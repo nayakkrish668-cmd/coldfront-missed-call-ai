@@ -1998,6 +1998,10 @@ def send_missed_call_text(caller: str, client: dict):
         f"Hey! Sorry we missed your call at {client['business_name']}. "
         f"What can we help with? (Reply here and we'll get right back to you. Reply STOP to opt out.)"
     )
+    # The shared demo line texts under ColdFront Studio's own A2P campaign,
+    # so say whose demo it is (carriers expect the registered brand named).
+    if not get_client_row(client.get("twilio_number", "")):
+        body = "[ColdFront Studio demo] " + body
     try:
         send_sms(caller, body, client["twilio_number"])
         log_event("missed_call_text_sent", caller=caller)

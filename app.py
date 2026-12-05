@@ -515,6 +515,34 @@ def get_onboarding_thread(phone: str) -> dict | None:
         return dict(row) if row else None
 
 
+def close_onboarding_thread(phone: str = "", subscription_id: str = ""):
+    """Ends an onboarding conversation so later texts from that phone go to
+    normal routing (demo/sales) instead of setup."""
+    with closing(get_db()) as conn:
+        if phone:
+            conn.execute("DELETE FROM onboarding_threads WHERE phone = ?", (phone,))
+        if subscription_id:
+            conn.execute("DELETE FROM onboarding_threads WHERE subscription_id = ?", (subscription_id,))
+        conn.commit()
+
+
+INACTIVE_SUBSCRIPTION_STATUSES = {"canceled", "incomplete_expired", "unpaid"}
+
+
+def subscription_is_inactive(subscription_id: str) -> bool:
+    """True only when Stripe positively says the subscription is dead.
+    Unknown (no key, no id, Stripe error) counts as active, so a Stripe
+    hiccup never blocks a real paying customer's setup."""
+    if not STRIPE_SECRET_KEY or not subscription_id:
+        return False
+    try:
+        sub = stripe.Subscription.retrieve(subscription_id)
+        return (sub.get("status") or "") in INACTIVE_SUBSCRIPTION_STATUSES
+    except Exception as exc:  # noqa: BLE001
+        log_event("subscription_status_check_failed", subscription_id=subscription_id, error=str(exc))
+        return False
+
+
 # ---------------------------------------------------------------------
 # Per-client config. Each real client gets their own Twilio number; the
 # "To" field Twilio sends on every webhook (call or text) IS that number,
@@ -1536,6 +1564,23 @@ def complete_onboarding(phone: str, thread: dict, info: dict):
     business_phone_raw = info.get("business_phone", "")
     business_phone = _normalize_us_phone(business_phone_raw) or business_phone_raw or None
 
+    # Never buy a number for a canceled/expired checkout (e.g. an old test
+    # purchase whose onboarding thread was still open).
+    if subscription_is_inactive(thread.get("subscription_id", "")):
+        log_event("complete_onboarding_skipped_inactive_subscription", phone=phone,
+                  subscription_id=thread.get("subscription_id", ""))
+        close_onboarding_thread(phone=phone)
+        try:
+            send_sms(
+                FORWARD_TO,
+                f"⚠️ Skipped setup for {business or phone}: their Stripe subscription is canceled/expired, "
+                "so no number was bought. Onboarding thread closed.",
+                TWILIO_NUMBER,
+            )
+        except TwilioException as exc:
+            log_event("inactive_sub_notify_failed", phone=phone, error=str(exc))
+        return
+
     # Extend the trial regardless of whether auto-provisioning succeeds
     # below — this was previously only called on the success path, which
     # meant the one customer whose setup needed Krish's manual help (the
@@ -2074,6 +2119,13 @@ def sms():
     # still has an open sales_threads row and we want the newer, more
     # relevant conversation (collecting setup info) to win.
     onboarding_thread = get_onboarding_thread(caller)
+    if onboarding_thread and subscription_is_inactive(onboarding_thread.get("subscription_id", "")):
+        # Old/canceled checkout (e.g. a test purchase): stop treating this
+        # phone as a customer in setup, and route the text normally.
+        log_event("onboarding_thread_closed_inactive_subscription", caller=caller,
+                  subscription_id=onboarding_thread.get("subscription_id", ""))
+        close_onboarding_thread(phone=caller)
+        onboarding_thread = None
     if onboarding_thread:
         normalized = body.strip().upper()
         resp = MessagingResponse()
@@ -2693,6 +2745,7 @@ def stripe_webhook():
         # subscription back to a client row; an unmatched subscription
         # (e.g. one from before this was tracked) is logged, not guessed at.
         subscription = event["data"]["object"]
+        close_onboarding_thread(subscription_id=subscription.get("id", ""))
         client = get_client_by_subscription(subscription.get("id", ""))
         if client:
             release_client_number(client["twilio_number"], client["business_name"])

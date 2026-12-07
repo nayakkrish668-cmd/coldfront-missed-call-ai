@@ -840,11 +840,19 @@ def log_event(kind: str, **fields):
     logging.info("%s | %s", kind, fields)
 
 
-def send_sms(to: str, body: str, from_number: str):
+def send_sms(to: str, body: str, from_number: str) -> bool:
+    """Returns False (and sends nothing) when from_number belongs to a client
+    whose own A2P campaign isn't approved yet — see the per-client A2P
+    section at the bottom of this file. Carriers would block those texts
+    anyway, and sending unregistered traffic hurts the account."""
+    if not a2p_outbound_allowed(from_number):
+        log_event("sms_held_a2p_pending", to=to, from_number=from_number)
+        return False
     if not twilio_client:
         print(f"[DRY RUN] Would text {to} from {from_number}: {body}")
-        return
+        return True
     twilio_client.messages.create(to=to, from_=from_number, body=body)
+    return True
 
 
 # Uptime monitoring only confirms the server is reachable, not that the AI
@@ -1379,6 +1387,7 @@ def _area_code(e164_phone: str) -> str | None:
 def provision_client_number(
     business: str, trade: str, forward_to: str, subscription_id: str = "",
     routing_mode: str = ROUTING_RING_FIRST, emergency_phone: str | None = None,
+    register_a2p: bool = False, contact_phone: str = "",
 ) -> str | None:
     """Buy a new Twilio number for this client and immediately wire it into
     the clients table with voice/sms webhooks pointed at this same app, so
@@ -1433,7 +1442,13 @@ def provision_client_number(
         # unable to send a single text. Never let this block provisioning:
         # a failure here gets logged (and surfaced below) rather than
         # unwinding the number purchase or failing the whole onboarding.
-        if TWILIO_MESSAGING_SERVICE_SID:
+        if register_a2p:
+            # Per-client A2P: this number gets its OWN Messaging Service once
+            # the client's own campaign is approved. Recording the
+            # registration BEFORE the client row exists means there's never a
+            # moment where the number is live and its texts aren't held.
+            a2p_store.create(bought.phone_number, business or "New Client", trade or "home services", contact_phone)
+        elif TWILIO_MESSAGING_SERVICE_SID:
             try:
                 twilio_client.messaging.v1.services(TWILIO_MESSAGING_SERVICE_SID).phone_numbers.create(
                     phone_number_sid=bought.sid
@@ -1481,6 +1496,7 @@ def release_client_number(twilio_number: str, business: str):
     a billing-side hiccup here should never crash the cancellation
     webhook. Looks the number up by phone_number rather than trusting a
     stored SID, since none was ever stored."""
+    teardown_client_registration(twilio_number)
     if twilio_client:
         try:
             matches = twilio_client.incoming_phone_numbers.list(phone_number=twilio_number, limit=1)
@@ -1588,11 +1604,21 @@ def complete_onboarding(phone: str, thread: dict, info: dict):
     # it. Not perfect when it falls back to manual (their forwarding may
     # not actually go live the instant this fires), but "now + 7 days"
     # beats "never extended."
-    extend_trial_to_full_term(thread.get("subscription_id", ""), business)
+    #
+    # With per-client A2P on, texting can't start until the client's own
+    # campaign is approved, which can take days. So instead the trial is
+    # held open now, and the real 7 days start the moment it's approved
+    # (see on_registration_approved at the bottom of this file).
+    isv = a2p_isv_active()
+    if isv:
+        hold_trial_for_registration(thread.get("subscription_id", ""), business)
+    else:
+        extend_trial_to_full_term(thread.get("subscription_id", ""), business)
 
     new_number = provision_client_number(
         business, trade, forward_to, thread.get("subscription_id", ""),
         routing_mode=ROUTING_CARRIER_FORWARD, emergency_phone=business_phone,
+        register_a2p=isv, contact_phone=phone,
     )
     if new_number:
         plan = plan_from_tier(thread.get("tier", ""))
@@ -1606,7 +1632,10 @@ def complete_onboarding(phone: str, thread: dict, info: dict):
                 f"Lead alerts go to {_format_phone_for_display(forward_to)}.\n"
                 "THEY STILL NEED TO: forward unanswered calls on their business line to "
                 f"{display_number}. They were told to reply with their carrier; send them the exact "
-                "steps and test-call their line once it's on. Text-back activates once A2P clears.",
+                "steps and test-call their line once it's on. "
+                + ("They were also sent their texting registration form. Their texts stay held until their "
+                   "own campaign is approved (status: /admin/registrations)."
+                   if isv else "Text-back activates once A2P clears."),
                 TWILIO_NUMBER,
             )
         except TwilioException as exc:
@@ -1618,12 +1647,17 @@ def complete_onboarding(phone: str, thread: dict, info: dict):
                 "business number; customers never see this one. One last step: set your business line to "
                 f"forward UNANSWERED calls to {display_number} (most phone companies do this with a short "
                 "dial code or a setting in your phone or VoIP app). Reply with your phone company's name "
-                "and Krish will text you the exact steps. Text-back switches on once carrier registration "
-                f"clears, usually within a day or two. Your {TRIAL_LENGTH_DAYS}-day trial starts counting "
-                "from right now, not from when you paid.",
+                "and Krish will text you the exact steps. "
+                + (f"Text-back switches on once carriers approve your business for texting, and your "
+                   f"{TRIAL_LENGTH_DAYS}-day trial starts that day, not before."
+                   if isv else
+                   "Text-back switches on once carrier registration clears, usually within a day or two. "
+                   f"Your {TRIAL_LENGTH_DAYS}-day trial starts counting from right now, not from when you paid."),
                 TWILIO_NUMBER,
             )
             append_message(phone, "assistant", "[auto-provisioning confirmation sent]")
+            if isv:
+                send_registration_form_link(phone, new_number)
             send_intake_form_link(phone)
             if plan in (PLAN_GROWTH, PLAN_FULL):
                 send_growth_howto(forward_to, new_number)
@@ -1993,17 +2027,25 @@ def voice_opt_in():
 # Voice status callback: fires after the Dial attempt finishes.
 # If it wasn't answered, text the caller immediately.
 # ---------------------------------------------------------------------
-def send_missed_call_text(caller: str, client: dict):
-    body = (
-        f"Hey! Sorry we missed your call at {client['business_name']}. "
+def missed_call_text_body(business_name: str) -> str:
+    # Also submitted word for word as a sample message in each client's own
+    # A2P campaign (see the per-client A2P section), so keep them in sync.
+    return (
+        f"Hey! Sorry we missed your call at {business_name}. "
         f"What can we help with? (Reply here and we'll get right back to you. Reply STOP to opt out.)"
     )
+
+
+def send_missed_call_text(caller: str, client: dict):
+    body = missed_call_text_body(client["business_name"])
     # The shared demo line texts under ColdFront Studio's own A2P campaign,
     # so say whose demo it is (carriers expect the registered brand named).
     if not get_client_row(client.get("twilio_number", "")):
         body = "[ColdFront Studio demo] " + body
     try:
-        send_sms(caller, body, client["twilio_number"])
+        if not send_sms(caller, body, client["twilio_number"]):
+            record_event(client["twilio_number"], "missed_call_text_held_a2p", caller)
+            return
         log_event("missed_call_text_sent", caller=caller)
         record_event(client["twilio_number"], "missed_call_texted", caller)
     except TwilioException as exc:
@@ -2106,6 +2148,21 @@ def sms():
     # reply (or a second STOP/HELP confirmation) for one inbound text.
     if message_sid and not claim_request_once(f"sms:{message_sid}"):
         log_event("sms_duplicate_retry_skipped", caller=caller, message_sid=message_sid)
+        return Response(str(MessagingResponse()), mimetype="text/xml")
+
+    # A client whose own A2P campaign isn't approved yet can't send texts,
+    # including replies. Keep the consent record in sync and log it, but
+    # don't reply (carriers would block it, and unregistered traffic hurts
+    # the account). Nothing reaches here for clients set up before
+    # per-client registration, or for the demo line.
+    if to_number and not a2p_outbound_allowed(to_number):
+        normalized = body.strip().upper()
+        if normalized in STOP_KEYWORDS:
+            set_consent(caller, False)
+        elif normalized in START_KEYWORDS:
+            set_consent(caller, True)
+        log_event("inbound_sms_held_a2p_pending", client=to_number, caller=caller)
+        record_event(to_number, "inbound_text_held_a2p", caller)
         return Response(str(MessagingResponse()), mimetype="text/xml")
 
     # The business owner texting their OWN ColdFront number from their cell
@@ -2362,7 +2419,7 @@ button{{margin-top:1rem;padding:.6rem 1.2rem;cursor:pointer}}
 .msg{{background:#e6f4ea;padding:.6rem .8rem;border-radius:4px;margin-bottom:1rem}}
 nav a{{font-size:.85rem;color:#555}}
 </style></head><body>
-<nav><a href="/admin/users">Manage admin logins &rarr;</a> &nbsp; <a href="/admin/pipeline">Pipelines</a> &nbsp; <a href="/admin/reviews">Google reviews</a> &nbsp; <a href="/admin/content">Monthly content</a></nav>
+<nav><a href="/admin/users">Manage admin logins &rarr;</a> &nbsp; <a href="/admin/registrations">Texting registrations</a> &nbsp; <a href="/admin/pipeline">Pipelines</a> &nbsp; <a href="/admin/reviews">Google reviews</a> &nbsp; <a href="/admin/content">Monthly content</a></nav>
 <h1>Clients</h1>
 {'<p class="msg">' + message + '</p>' if message else ''}
 <table><tr><th>Business</th><th>Twilio #</th><th>Trade</th><th>Forward to</th><th>Emergency #</th><th>Calls</th><th></th></tr>
@@ -3503,6 +3560,17 @@ def run_due_messages(now: datetime.datetime | None = None) -> int:
             status = "canceled"
         elif is_opted_out(msg["to_phone"]):
             status = "skipped_opt_out"
+        elif not a2p_outbound_allowed(client["twilio_number"]):
+            # Client's own campaign isn't approved yet: keep it queued
+            # (except a reminder, which would be stale by the time it went).
+            if msg["kind"].startswith("appt_reminder"):
+                status = "skipped_a2p_pending"
+            else:
+                with closing(get_db()) as conn:
+                    conn.execute("UPDATE scheduled_messages SET status = 'pending', send_at = ? WHERE id = ?",
+                                 (_iso(now + datetime.timedelta(hours=1)), msg["id"]))
+                    conn.commit()
+                continue
         else:
             local = now.astimezone(client_tz(client))
             if not _in_send_window(local):
@@ -3532,6 +3600,10 @@ def run_due_messages(now: datetime.datetime | None = None) -> int:
 
 def run_periodic_jobs(now: datetime.datetime | None = None):
     now = now or _utcnow()
+    try:
+        advance_pending_registrations(now)
+    except Exception as exc:  # noqa: BLE001 - never block reports/reviews
+        log_event("a2p_advance_error", error=str(exc))
     try:
         run_monthly_content(now)
     except Exception as exc:  # noqa: BLE001 - never block reports/reviews
@@ -4092,6 +4164,419 @@ def admin_content():
 Business Profile (Add update). Read each one first: the AI is told not to invent prices or claims, but check anyway.</p>
 {''.join(sections) or '<p>No clients yet.</p>'}
 </body></html>"""
+
+
+# =====================================================================
+# PER-CLIENT A2P 10DLC REGISTRATION (Twilio ISV flow)
+#
+# Carriers only deliver a client's texts once THAT client is registered
+# as its own Brand + Campaign. ColdFront's own registration only covers
+# ColdFront's own messaging (the demo line, onboarding texts). With
+# A2P_ISV_ENABLED=1, onboarding:
+#   1. buys the client's number as before, but doesn't attach it to the
+#      shared Messaging Service; it records a registration instead, which
+#      holds every text from that number;
+#   2. texts the client a form for their legal name, EIN, address and
+#      authorized contact;
+#   3. submits their Secondary Customer Profile, TrustProduct and Brand,
+#      then (once the brand is approved) a Messaging Service + Campaign;
+#   4. once the campaign is verified, puts the number in that service,
+#      stops holding texts, and starts the 7-day trial.
+# The Twilio steps live in a2p.py; this section wires them into the app.
+# Status: /admin/registrations.
+# =====================================================================
+import a2p
+
+A2P_ISV_ENABLED = os.environ.get("A2P_ISV_ENABLED", "0") == "1"
+# ColdFront's own Primary Customer Profile (BU...), Twilio Console > Trust Hub.
+TWILIO_PRIMARY_CUSTOMER_PROFILE_SID = os.environ.get("TWILIO_PRIMARY_CUSTOMER_PROFILE_SID", "")
+# Twilio wants the ISV's own email on each client's profile, not the client's.
+A2P_ISV_EMAIL = os.environ.get("A2P_ISV_EMAIL", "")
+# LOW_VOLUME = "Low Volume Mixed" ($1.50/mo per campaign). Fits a single
+# business's missed-call traffic (under 6,000 message segments a day).
+A2P_CAMPAIGN_USECASE = os.environ.get("A2P_CAMPAIGN_USECASE", "LOW_VOLUME")
+# "low_volume" = Low-Volume Standard brand ($4.50, no secondary vetting).
+# "standard" = Standard brand ($46 incl. secondary vetting), for higher volume.
+A2P_BRAND_TIER = os.environ.get("A2P_BRAND_TIER", "low_volume")
+A2P_TRIAL_HOLD_DAYS = int(os.environ.get("A2P_TRIAL_HOLD_DAYS", "30"))
+A2P_STUCK_ALERT_DAYS = int(os.environ.get("A2P_STUCK_ALERT_DAYS", "10"))
+A2P_FORM_LINK_DAYS = 60
+
+a2p_store = a2p.RegistrationStore(get_db)
+a2p_store.init()
+_a2p_signer = URLSafeTimedSerializer(_portal_secret(), salt="coldfront-a2p-registration")
+
+
+def a2p_isv_active() -> bool:
+    """Per-client registration runs only when it's switched on AND everything
+    it needs is configured; otherwise onboarding works exactly as before."""
+    return bool(A2P_ISV_ENABLED and twilio_client and TWILIO_PRIMARY_CUSTOMER_PROFILE_SID
+                and A2P_ISV_EMAIL and PUBLIC_BASE_URL)
+
+
+def a2p_outbound_allowed(from_number: str) -> bool:
+    try:
+        return a2p_store.outbound_allowed(from_number)
+    except sqlite3.Error as exc:
+        # Same as every other storage hiccup here: don't take texting down.
+        log_event("a2p_outbound_check_failed", from_number=from_number, error=str(exc))
+        return True
+
+
+def _number_slug(client_number: str) -> str:
+    return re.sub(r"\D", "", client_number or "")
+
+
+def _registration_for_slug(slug: str) -> dict | None:
+    if not slug.isdigit():
+        return None
+    return a2p_store.get(f"+{slug}")
+
+
+def a2p_privacy_url(client_number: str) -> str:
+    return f"{PUBLIC_BASE_URL.rstrip('/')}/legal/{_number_slug(client_number)}/sms-privacy"
+
+
+def a2p_terms_url(client_number: str) -> str:
+    return f"{PUBLIC_BASE_URL.rstrip('/')}/legal/{_number_slug(client_number)}/sms-terms"
+
+
+def a2p_form_url(client_number: str) -> str:
+    return f"{PUBLIC_BASE_URL.rstrip('/')}/register/{_a2p_signer.dumps(client_number)}"
+
+
+def _campaign_fields(reg: dict) -> dict:
+    number = reg["client_number"]
+    client = get_client_row(number) or {"business_name": reg.get("business_name") or "",
+                                        "routing_mode": ROUTING_CARRIER_FORWARD}
+    business = client.get("business_name") or reg.get("business_name") or ""
+    return a2p.build_campaign(
+        business=business,
+        trade=client.get("business_trade") or reg.get("business_trade") or "",
+        opt_in_prompt=build_opt_in_prompt({"business_name": business,
+                                           "routing_mode": client.get("routing_mode") or ROUTING_RING_FIRST}),
+        first_text=missed_call_text_body(business),
+        help_phone=_format_phone_for_display(number),
+        privacy_url=a2p_privacy_url(number),
+        terms_url=a2p_terms_url(number),
+        stop_keywords=STOP_KEYWORDS,
+        help_keywords=HELP_KEYWORDS,
+    )
+
+
+def _registrar() -> a2p.Registrar:
+    return a2p.Registrar(
+        twilio_client, a2p_store,
+        primary_profile_sid=TWILIO_PRIMARY_CUSTOMER_PROFILE_SID,
+        isv_email=A2P_ISV_EMAIL,
+        sms_webhook_url=f"{PUBLIC_BASE_URL.rstrip('/')}/sms",
+        campaign_builder=_campaign_fields,
+        usecase=A2P_CAMPAIGN_USECASE,
+        low_volume_brand=(A2P_BRAND_TIER != "standard"),
+        shared_messaging_service_sid=TWILIO_MESSAGING_SERVICE_SID,
+        log=log_event,
+    )
+
+
+def hold_trial_for_registration(subscription_id: str, business: str):
+    """Keeps the Stripe trial from running out (and charging $397) while the
+    client's registration is still in review. The real 7 days start on
+    approval. Never blocks setup if Stripe isn't configured or errors."""
+    if not STRIPE_SECRET_KEY or not subscription_id:
+        log_event("trial_hold_skipped", business=business, reason="no_key_or_sub_id")
+        return
+    try:
+        stripe.Subscription.modify(subscription_id, trial_end=int(time.time()) + A2P_TRIAL_HOLD_DAYS * 86400)
+        log_event("trial_held_for_registration", business=business, subscription_id=subscription_id)
+    except stripe.error.StripeError as exc:
+        log_event("trial_hold_failed", business=business, subscription_id=subscription_id, error=str(exc))
+
+
+def send_registration_form_link(phone: str, client_number: str):
+    try:
+        send_sms(
+            phone,
+            "Last step for texting: carriers require every business that texts its customers to register "
+            "its own details. It takes about 3 minutes and you'll need your EIN: "
+            f"{a2p_form_url(client_number)}",
+            TWILIO_NUMBER,
+        )
+        append_message(phone, "assistant", "[texting registration form link sent]")
+    except TwilioException as exc:
+        log_event("registration_form_link_failed", phone=phone, error=str(exc))
+
+
+def _alert_krish(text: str):
+    if not FORWARD_TO:
+        return
+    try:
+        send_sms(FORWARD_TO, text, TWILIO_NUMBER)
+    except TwilioException as exc:
+        log_event("a2p_owner_alert_failed", error=str(exc))
+
+
+def on_registration_approved(reg: dict):
+    number = reg["client_number"]
+    client = get_client_row(number) or {}
+    business = client.get("business_name") or reg.get("business_name") or "the client"
+    extend_trial_to_full_term(client.get("subscription_id") or "", business)
+    _alert_krish(f"✅ {business}'s texting campaign is approved. Texts from "
+                 f"{_format_phone_for_display(number)} are live and their {TRIAL_LENGTH_DAYS}-day trial started.")
+    if reg.get("contact_phone"):
+        try:
+            send_sms(
+                reg["contact_phone"],
+                f"Good news: carriers approved {business} for texting, so missed-call text-back is live on "
+                f"{_format_phone_for_display(number)}. Your {TRIAL_LENGTH_DAYS}-day trial starts today.",
+                TWILIO_NUMBER,
+            )
+        except TwilioException as exc:
+            log_event("a2p_approved_customer_notify_failed", client=number, error=str(exc))
+
+
+def advance_registration(client_number: str) -> str | None:
+    """Runs the next Twilio steps for one client and handles what changed."""
+    if not a2p_isv_active():
+        return None
+    old, new = _registrar().advance(client_number)
+    reg = a2p_store.get(client_number)
+    if not reg:
+        return new
+    if new == a2p.APPROVED and old != a2p.APPROVED:
+        on_registration_approved(reg)
+    elif new == a2p.NEEDS_ATTENTION and reg.get("alerted") != "needs_attention":
+        a2p_store.update(client_number, alerted="needs_attention")
+        _alert_krish(f"⚠️ {reg.get('business_name') or client_number}'s texting registration needs you: "
+                     f"{(reg.get('last_error') or '')[:200]} See /admin/registrations.")
+    return new
+
+
+def advance_pending_registrations(now: datetime.datetime | None = None):
+    now = now or _utcnow()
+    for reg in a2p_store.list({a2p.DETAILS_RECEIVED, a2p.BRAND_PENDING, a2p.CAMPAIGN_PENDING}):
+        advance_registration(reg["client_number"])
+    # Anything stuck in review (or with no form back) for too long: tell
+    # Krish once, so a trial hold doesn't quietly run out.
+    for reg in a2p_store.list(a2p.HOLDING_STATUSES - {a2p.NEEDS_ATTENTION}):
+        since = _parse_iso(reg.get("status_changed_at") or reg["created_at"])
+        key = f"stuck:{reg['status']}"
+        if now - since > datetime.timedelta(days=A2P_STUCK_ALERT_DAYS) and reg.get("alerted") != key:
+            a2p_store.update(reg["client_number"], alerted=key)
+            _alert_krish(f"⏳ {reg.get('business_name') or reg['client_number']}'s texting registration has been "
+                         f"'{a2p.STATUS_LABELS.get(reg['status'], reg['status'])}' for over {A2P_STUCK_ALERT_DAYS} "
+                         "days. Their Stripe trial hold may run out. See /admin/registrations.")
+
+
+def _kick_registration(client_number: str):
+    """Start the Twilio submission right away instead of waiting up to 5
+    minutes for the scheduler. Runs in the background so the form page
+    answers instantly."""
+    t = threading.Thread(target=advance_registration, args=(client_number,), daemon=True)
+    t.start()
+
+
+def teardown_client_registration(client_number: str):
+    """Churned client: delete their campaign + Messaging Service so the
+    monthly campaign fee stops. Never raises."""
+    reg = a2p_store.get(client_number)
+    if not reg:
+        return
+    if twilio_client:
+        try:
+            _registrar().teardown(client_number)
+            return
+        except Exception as exc:  # noqa: BLE001
+            log_event("a2p_teardown_failed", client=client_number, error=str(exc))
+    a2p_store.update(client_number, status=a2p.CANCELED)
+
+
+# ---------------------------------------------------------------- client form
+
+def _registration_form(token: str, reg: dict, values: dict, errors: list[str]) -> Response:
+    v = lambda k: _esc(values.get(k, ""))  # noqa: E731
+
+    def select(name, options, current):
+        opts = "".join(f"<option value='{_esc(o)}'{' selected' if o == current else ''}>"
+                       f"{_esc(o.replace('_', ' ').title() if o.isupper() else o)}</option>" for o in options)
+        return f"<select name='{name}' style='font-size:1rem;padding:.6rem;width:100%;margin:.4rem 0 .8rem'>" \
+               f"<option value=''>Choose…</option>{opts}</select>"
+
+    err = ("<div class='card' style='border-color:#d33'><b>Please fix:</b><ul>"
+           + "".join(f"<li>{_esc(e)}</li>" for e in errors) + "</ul></div>") if errors else ""
+    inner = f"""<h1>Register {_esc(reg.get('business_name') or 'your business')} for texting</h1>
+<div class='card'><p>US carriers only deliver business texts from registered businesses. ColdFront submits this
+to our texting provider (Twilio) and the carrier registry on your behalf. Use the details exactly as they appear
+on your IRS EIN letter. Once carriers approve it, usually within a few days, missed-call text-back switches on and
+your {TRIAL_LENGTH_DAYS}-day trial starts.</p></div>
+{err}
+<form method='POST' class='card'>
+<h2>Business</h2>
+<label>Legal business name</label><input name='legal_name' value='{v('legal_name')}' required>
+<label>Business type</label>{select('business_type', a2p.BUSINESS_TYPES, values.get('business_type', ''))}
+<label>EIN (federal tax ID)</label><input name='ein' inputmode='numeric' placeholder='12-3456789' autocomplete='off' required>
+<label>Industry</label>{select('industry', a2p.BUSINESS_INDUSTRIES, values.get('industry', 'CONSTRUCTION'))}
+<label>Website</label><input name='website_url' value='{v('website_url')}' placeholder='https://yourbusiness.com' required>
+<h2>Business address (as registered with the IRS)</h2>
+<label>Street</label><input name='street' value='{v('street')}' required>
+<label>Suite / unit (optional)</label><input name='street2' value='{v('street2')}'>
+<label>City</label><input name='city' value='{v('city')}' required>
+<label>State (2 letters)</label><input name='state' value='{v('state')}' maxlength='2' required>
+<label>ZIP</label><input name='postal_code' value='{v('postal_code')}' inputmode='numeric' required>
+<h2>Authorized contact</h2>
+<p class='muted'>The owner or another person who can speak for the business. The carrier registry may email or call them.</p>
+<label>First name</label><input name='rep_first_name' value='{v('rep_first_name')}' required>
+<label>Last name</label><input name='rep_last_name' value='{v('rep_last_name')}' required>
+<label>Email</label><input name='rep_email' type='email' value='{v('rep_email')}' required>
+<label>Phone</label><input name='rep_phone' type='tel' value='{v('rep_phone')}' required>
+<label>Title</label><input name='rep_title' value='{v('rep_title')}' placeholder='Owner' required>
+<label>Position</label>{select('rep_position', a2p.JOB_POSITIONS, values.get('rep_position', ''))}
+<label style='display:flex;gap:.5rem;align-items:flex-start;margin:.6rem 0 1rem'>
+<input type='checkbox' name='confirm' value='1' style='width:auto;margin:.2rem 0 0'>
+<span>I'm authorized to register this business, and these details match our IRS records.</span></label>
+<button>Submit registration</button>
+</form>"""
+    return _portal_page("Texting registration", inner)
+
+
+@app.route("/register/<token>", methods=["GET", "POST"])
+def registration_form(token):
+    try:
+        client_number = _a2p_signer.loads(token, max_age=A2P_FORM_LINK_DAYS * 86400)
+    except BadSignature:
+        return _portal_page("Link expired", "<h1>This link has expired</h1><div class='card'>"
+                            "Text ColdFront and we'll send you a fresh one.</div>"), 404
+    reg = a2p_store.get(client_number)
+    if not reg:
+        abort(404)
+    if reg["status"] not in (a2p.AWAITING_DETAILS, a2p.NEEDS_ATTENTION) or reg["sids"].get("brand"):
+        label = a2p.STATUS_LABELS.get(reg["status"], reg["status"])
+        return _portal_page("Texting registration", f"<h1>Registration received</h1><div class='card'>"
+                            f"<p>Status: <b>{_esc(label)}</b>.</p><p class='muted'>We'll text you as soon as "
+                            "carriers approve it. Questions? Just text ColdFront.</p></div>")
+    if request.method == "GET":
+        return _registration_form(token, reg, {}, [])
+
+    if _rate_limited(f"a2p_form:{client_number}"):
+        return Response("Too many attempts. Try again in a few minutes.", 429)
+    details, errors = a2p.validate_details(request.form)
+    if errors:
+        return _registration_form(token, reg, request.form, errors)
+    if not a2p_store.save_details(client_number, details):
+        return _portal_page("Texting registration", "<h1>Already submitted</h1><div class='card'>"
+                            "Your registration is already in. Text ColdFront if anything changed.</div>")
+    log_event("a2p_details_received", client=client_number, business=details["legal_name"])
+    _alert_krish(f"📝 {details['legal_name']} sent their texting registration details. Submitting to Twilio now.")
+    _kick_registration(client_number)
+    return _portal_page("Texting registration", "<h1>Thanks, you're all set</h1><div class='card'><p>We're "
+                        "submitting your registration now. Carrier review usually takes a few days; we'll text "
+                        "you the moment it's approved and text-back is live.</p></div>")
+
+
+# ---------------------------------------------------------------- hosted SMS policy pages
+# Each client's campaign must link a privacy policy and terms that name
+# that business. Most trades don't have SMS-specific ones, so the app
+# hosts a plain version per client.
+
+def _policy_page(slug: str, title: str, paragraphs_fn) -> Response:
+    reg = _registration_for_slug(slug)
+    if not reg or reg["status"] == a2p.CANCELED:
+        abort(404)
+    client = get_client_row(reg["client_number"]) or {}
+    business = client.get("business_name") or reg.get("business_name") or ""
+    body = "".join(f"<p>{_esc(p)}</p>" for p in paragraphs_fn(business))
+    return _portal_page(f"{business} {title}", f"<h1>{_esc(business)}: {_esc(title)}</h1><div class='card'>{body}"
+                        f"<p class='muted'>Questions: call or text {_esc(_format_phone_for_display(reg['client_number']))}.</p></div>")
+
+
+@app.route("/legal/<slug>/sms-privacy", methods=["GET"])
+def sms_privacy_page(slug):
+    return _policy_page(slug, "SMS Privacy Policy", a2p.privacy_policy_text)
+
+
+@app.route("/legal/<slug>/sms-terms", methods=["GET"])
+def sms_terms_page(slug):
+    return _policy_page(slug, "SMS Terms", a2p.terms_text)
+
+
+# ---------------------------------------------------------------- admin status page
+
+@app.route("/admin/registrations", methods=["GET", "POST"])
+@require_admin_auth
+def admin_registrations():
+    message = ""
+    if request.method == "POST":
+        number = request.form.get("client_number", "")
+        action = request.form.get("action", "")
+        if action == "check" and number:
+            if not a2p_isv_active():
+                message = "Per-client registration isn't switched on (see A2P_* settings on Render)."
+            else:
+                status = advance_registration(number)
+                message = f"Checked {number}: {a2p.STATUS_LABELS.get(status or '', status or 'not found')}."
+        elif action == "resume" and number:
+            status = _registrar().resume(number)
+            message = f"{number}: {a2p.STATUS_LABELS.get(status or '', status or 'not found')}."
+        elif action == "start" and number:
+            client = get_client_row(number)
+            if not client:
+                message = f"{number} isn't a client."
+            elif a2p_store.get(number):
+                message = f"{number} already has a registration."
+            else:
+                a2p_store.create(number, client["business_name"], client["business_trade"], "")
+                message = (f"Started a registration for {client['business_name']}. Their texts are held from now "
+                           "until it's approved. Send them the form link below.")
+
+    rows = []
+    for reg in a2p_store.list():
+        sids = reg["sids"]
+        detail = "; ".join(f"{k}={v}" for k, v in sids.items() if v not in ("1",) and k in
+                           ("profile", "trust_product", "brand", "messaging_service", "campaign"))
+        actions = ""
+        if reg["status"] in (a2p.DETAILS_RECEIVED, a2p.BRAND_PENDING, a2p.CAMPAIGN_PENDING):
+            actions = (f"<form method='POST' style='display:inline'><input type='hidden' name='client_number' "
+                       f"value='{_esc(reg['client_number'])}'><input type='hidden' name='action' value='check'>"
+                       "<button>Check now</button></form>")
+        if reg["status"] == a2p.NEEDS_ATTENTION and sids.get("brand"):
+            actions = (f"<form method='POST' style='display:inline'><input type='hidden' name='client_number' "
+                       f"value='{_esc(reg['client_number'])}'><input type='hidden' name='action' value='resume'>"
+                       "<button>Resume checking</button></form><div class='muted'>Fix it in Twilio Console "
+                       "(Trust Hub &gt; A2P brands/campaigns) first.</div>")
+        if reg["status"] in (a2p.AWAITING_DETAILS, a2p.NEEDS_ATTENTION) and not sids.get("brand"):
+            actions += (f"<div class='muted' style='margin-top:.3rem'>Form link: "
+                        f"<input readonly onclick='this.select()' value='{_esc(a2p_form_url(reg['client_number']))}' "
+                        "style='width:100%'></div>")
+        rows.append(
+            f"<tr><td>{_esc(reg.get('business_name'))}<br><span class='muted'>"
+            f"{_esc(_format_phone_for_display(reg['client_number']))}</span></td>"
+            f"<td><b>{_esc(a2p.STATUS_LABELS.get(reg['status'], reg['status']))}</b>"
+            f"<div class='muted'>brand: {_esc(reg.get('brand_status') or '—')} · campaign: "
+            f"{_esc(reg.get('campaign_status') or '—')}</div></td>"
+            f"<td class='muted'>{_esc(reg.get('last_error') or '')}<div>{_esc(detail)}</div></td>"
+            f"<td class='muted'>{_esc((reg.get('status_changed_at') or '')[:16].replace('T', ' '))} UTC</td>"
+            f"<td>{actions}</td></tr>"
+        )
+    unregistered = [c for c in list_clients() if not a2p_store.get(c["twilio_number"])]
+    start_form = ""
+    if unregistered:
+        opts = "".join(f"<option value='{_esc(c['twilio_number'])}'>{_esc(c['business_name'])} "
+                       f"({_esc(_format_phone_for_display(c['twilio_number']))})</option>" for c in unregistered)
+        start_form = (f"<h2>Start a registration for an existing client</h2><form method='POST'>"
+                      f"<select name='client_number'>{opts}</select><input type='hidden' name='action' value='start'> "
+                      "<button>Start</button><p class='muted'>Their texts are held from the moment you start "
+                      "until their own campaign is approved, so only do this for a client who isn't live yet.</p></form>")
+    switched = ("On" if a2p_isv_active() else
+                "Off: onboarding uses the shared Messaging Service as before. Needs A2P_ISV_ENABLED=1, "
+                "TWILIO_PRIMARY_CUSTOMER_PROFILE_SID, A2P_ISV_EMAIL and PUBLIC_BASE_URL.")
+    return f"""<html><head><title>Texting registrations</title>{_ADMIN_CSS}</head><body>
+<nav><a href='/admin/clients'>&larr; Clients</a></nav><h1>Texting registrations (A2P 10DLC)</h1>
+{'<p>' + _esc(message) + '</p>' if message else ''}
+<p class='muted'>Per-client registration: {_esc(switched)} Checked automatically every 5 minutes.</p>
+<table><tr><th>Client</th><th>Status</th><th>Last error / Twilio IDs</th><th>Since</th><th></th></tr>
+{''.join(rows) or '<tr><td colspan=5>No registrations yet.</td></tr>'}</table>
+{start_form}
+</body></html>"""
+
 
 
 if __name__ == "__main__":

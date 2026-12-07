@@ -2970,6 +2970,10 @@ def plan_has_growth(client: dict) -> bool:
 
 def plan_from_tier(tier: str) -> str:
     t = (tier or "").lower()
+    # Launch offer (first 5 shops) gets Growth features at the Starter price:
+    # the offer email promises review requests.
+    if "launch offer" in t:
+        return PLAN_GROWTH
     if "growth" in t:
         return PLAN_GROWTH
     if "full" in t:

@@ -2669,6 +2669,8 @@ def admin_email_unsubscribes():
 PAYMENT_LINK_TIERS = {
     "plink_1UQbcFHAFB70lN9eGmYKOKLL": "Starter ($397/mo)",
     "plink_1UQbcHHAFB70lN9e7I2PWrGd": "Growth ($697/mo)",
+    # Launch offer: Starter price, no setup fee, capped at 5 sign-ups in Stripe.
+    "plink_1Uk8XIHAFB70lN9eoBC55BsZ": "Starter - Launch Offer ($397/mo, no setup fee)",
 }
 
 

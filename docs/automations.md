@@ -84,6 +84,32 @@ waits up to `OUTREACH_VA_WAIT_DAYS` (default 3) for the VA's call, and at least
 an hour after it. Unsubscribed, do-not-call and wrong-number leads are skipped.
 Import leads from the Mac scripts as a CSV at `/admin/outreach`.
 
+## 5. Proof engine
+
+`/admin/proof` (always on, read-only) shows each client's missed calls caught,
+callers texted back, leads and jobs booked since they went live, with a
+**Draft case study** button that writes one from those numbers only.
+
+`PROOF_REVIEW_ASK_ENABLED=1` (needs `COLDFRONT_REVIEW_LINK`): once, between
+day 30 and day 60, on a weekday 10 AM to 5 PM their time, every client gets a
+text with their first-month numbers asking for a Google review. Every client
+is asked, not only happy ones, which is what Google's review rules require.
+
+## 6. Forwarding watchdog
+
+`WATCHDOG_ENABLED=1`: if a call-forwarding client who had at least 2 forwarded
+calls in the previous two weeks gets none for 3 days, you get one text. It
+re-arms once calls come back.
+
+## 7. Referral text
+
+`REFERRAL_TEXT_ENABLED=1` (needs `REFERRAL_LINK_BASE`, or falls back to
+`LAUNCH_OFFER_URL`; `REFERRAL_CREDIT` defaults to 100): after a client's first
+booked job they get one text with their own link (the payment link plus
+`?client_reference_id=ref_...`). When someone pays through it you get a text
+saying which client to credit. Apply the credit in Stripe yourself, then press
+**Mark credited** on `/admin/proof`.
+
 ## 8. VA pay
 
 `/admin/va-pay` shows each week (Monday to Sunday, Eastern):

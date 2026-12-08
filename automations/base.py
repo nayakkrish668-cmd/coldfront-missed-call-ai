@@ -86,3 +86,38 @@ def table(headers: list[str], rows: list[list]) -> str:
     head = "".join(f"<th>{esc(h)}</th>" for h in headers)
     body = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in rows)
     return f"<table><tr>{head}</tr>{body}</table>" if rows else "<p class='muted'>Nothing yet.</p>"
+
+
+def http_json(method: str, url: str, body: dict | None = None, headers: dict | None = None, timeout: int = 20) -> dict:
+    """Small JSON-over-HTTPS helper (the app has no requests dependency).
+    Raises urllib.error.URLError / ValueError on failure."""
+    import json
+    import urllib.request
+
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers={"Content-Type": "application/json", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read().decode() or "{}"
+    return json.loads(raw)
+
+
+def instantly(method: str, path: str, body: dict | None = None) -> dict:
+    key = env("INSTANTLY_API_KEY")
+    if not key:
+        raise RuntimeError("INSTANTLY_API_KEY not set")
+    return http_json(method, "https://api.instantly.ai" + path, body, {"Authorization": f"Bearer {key}"})
+
+
+def unsubscribed_emails() -> set[str]:
+    with db() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS email_unsubscribes (email TEXT PRIMARY KEY, created_at TEXT NOT NULL)")
+        return {r["email"] for r in conn.execute("SELECT email FROM email_unsubscribes")}
+
+
+def add_unsubscribe(email: str):
+    with db() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS email_unsubscribes (email TEXT PRIMARY KEY, created_at TEXT NOT NULL)")
+        conn.execute("INSERT OR IGNORE INTO email_unsubscribes (email, created_at) VALUES (?, ?)",
+                     ((email or "").strip().lower(), iso(utcnow())))
+        conn.commit()

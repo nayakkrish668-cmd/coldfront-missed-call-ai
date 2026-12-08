@@ -22,7 +22,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import app as core  # noqa: E402
 import automations  # noqa: E402
 
-FLAG_NAMES = list(automations.base.FLAGS) + ["VA_USERNAME", "VA_PASSWORD", "DEMO_LINE_NUMBER"]
+FLAG_NAMES = list(automations.base.FLAGS) + ["VA_USERNAME", "VA_PASSWORD", "DEMO_LINE_NUMBER", "INSTANTLY_API_KEY",
+              "INSTANTLY_WEBHOOK_TOKEN", "INSTANTLY_CAMPAIGN_ID", "CALENDLY_URL", "LAUNCH_OFFER_URL", "OUTREACH_METROS"]
 
 
 @pytest.fixture

@@ -405,6 +405,7 @@ def va_page():
     form = (
         f"<p><b>{base.esc(message)}</b></p>" if message else ""
     ) + (
+        "<p><a href='/va/call-list'>Shops to call next</a></p>"
         "<h2>Log a call</h2><form method='post'>"
         "<label>Business<br><input name='business' required></label><br>"
         "<label>Phone you dialed<br><input name='phone' type='tel' required></label><br>"

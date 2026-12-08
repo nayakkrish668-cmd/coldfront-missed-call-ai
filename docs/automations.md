@@ -52,6 +52,38 @@ If a person answered, the line is blank, so the email uses its normal opener.
 
 The VA says who they are on every call and never poses as a customer.
 
+## 3. Reply bot
+
+`REPLY_BOT_ENABLED=1`, plus `INSTANTLY_WEBHOOK_TOKEN` (any long random
+string), `INSTANTLY_API_KEY`, `CALENDLY_URL`, `LAUNCH_OFFER_URL`.
+
+In Instantly, add a webhook for **reply received** pointing to
+`https://<your Render URL>/webhooks/instantly?token=<INSTANTLY_WEBHOOK_TOKEN>`.
+
+Each reply is sorted by Claude. Interested replies get a drafted answer with
+the launch-offer and Calendly links and you get a text; questions get a
+drafted answer; unsubscribes and "not interested" go on the email
+unsubscribe list. Review and send drafts at `/admin/replies`.
+`REPLY_BOT_AUTOSEND=1` also sends the interested reply straight away
+(questions are never sent without you).
+
+## 4. Lead pulls and daily sends on the server
+
+`OUTREACH_LEAD_PULL_ENABLED=1` (needs `GOOGLE_PLACES_API_KEY`; Places bills
+past its free tier): weekdays at 7 AM Eastern, pulls up to
+`OUTREACH_PULL_PER_DAY` (default 60) new HVAC shops across `OUTREACH_METROS`
+(default `Atlanta, GA; Jacksonville, FL; Tampa, FL; Orlando, FL; Charlotte, NC`)
+and finds the contact email published on each shop's own site. The VA's list
+of shops to call is at `/va/call-list`.
+
+`OUTREACH_SEND_ENABLED=1` (needs `INSTANTLY_API_KEY`, `INSTANTLY_CAMPAIGN_ID`):
+weekdays at 8 AM Eastern, adds up to `OUTREACH_DAILY_CAP` (default 30) leads to
+the Instantly campaign, which does the actual sending, follow-ups and
+unsubscribe link. Each lead carries `secret_shopper_line` and `city`. A lead
+waits up to `OUTREACH_VA_WAIT_DAYS` (default 3) for the VA's call, and at least
+an hour after it. Unsubscribed, do-not-call and wrong-number leads are skipped.
+Import leads from the Mac scripts as a CSV at `/admin/outreach`.
+
 ## 8. VA pay
 
 `/admin/va-pay` shows each week (Monday to Sunday, Eastern):

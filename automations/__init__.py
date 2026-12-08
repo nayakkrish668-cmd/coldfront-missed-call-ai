@@ -10,7 +10,7 @@ from flask import request
 
 from . import base
 
-MODULE_NAMES = ["onboarding", "registration", "va", "replies", "outreach"]
+MODULE_NAMES = ["onboarding", "registration", "va", "replies", "outreach", "upkeep"]
 
 
 def _modules():

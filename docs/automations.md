@@ -1,0 +1,69 @@
+# Automations
+
+Everything here ships **off**. Each switch is a Render environment variable;
+set it to `1` to turn that piece on. `/admin/automations` shows every switch
+and where each client stands.
+
+## 1. Self-serve onboarding (forwarding + texting registration)
+
+`AUTO_FORWARDING_ENABLED=1`
+
+After a payment, the onboarding texts already buy the client a number. With
+this on:
+
+1. The client replies with their phone company and gets the exact code:
+   Verizon family `*71` + number, AT&T/T-Mobile family `**61*1` + number + `#`,
+   business VoIP (RingCentral, Grasshopper, Ooma...) gets settings steps.
+2. They reply **DONE**. The app calls their business line from the main
+   ColdFront number. They let it ring; their carrier forwards it to the
+   ColdFront number, and the app recognises its own test call.
+3. Pass: client is marked live, both of you get a text.
+   Fail (no forwarded call within ~2.5 minutes): they're asked to re-check and
+   reply DONE again, and you get an alert. **HELP** at any point texts you.
+
+`AUTO_REGISTRATION_ENABLED=1` (Twilio charges brand and campaign fees per client)
+
+Needs `TWILIO_PRIMARY_CUSTOMER_PROFILE_SID` (ColdFront's approved primary
+profile, starts with BU) and optionally `ISV_EMAIL`.
+
+The client gets a one-time link to a 3-minute form (legal name, EIN, address,
+their name and title). They tick the authorization box themselves. The app
+then files their secondary customer profile, A2P trust product, brand, and a
+LOW_VOLUME campaign whose opt-in text matches the real "press 1" call flow,
+and moves their number onto their own messaging service once it's verified.
+The EIN goes straight to Twilio and is never saved in the database or logs.
+
+## 2. Secret-shopper hook
+
+The VA logs every call at `/va` (separate login: `VA_USERNAME` /
+`VA_PASSWORD`). From the **first** call to each shop, made on a weekday
+between 8 AM and 5 PM shop time, that didn't reach a person, the app writes
+an honest opener:
+
+> We called your line Tuesday at 2:14 PM and it went to voicemail.
+
+If a person answered, the line is blank, so the email uses its normal opener.
+
+- Merge field: `{{secret_shopper_line}}`. Put it on its own first line of each
+  template, above the normal opener, so a blank value just drops out.
+- Download for Instantly or `send_campaign.py`: `/admin/secret-shopper.csv`
+  (columns `phone, business, email, first_call_result, secret_shopper_line`).
+- Full log: `/admin/va-calls` and `/admin/va-calls.csv`.
+
+The VA says who they are on every call and never poses as a customer.
+
+## 8. VA pay
+
+`/admin/va-pay` shows each week (Monday to Sunday, Eastern):
+hours × `VA_HOURLY_RATE` (default 6) + `VA_DEMO_BONUS` (default 2) per demo
+try that Twilio's call log confirms reached `DEMO_LINE_NUMBER` + 
+`VA_CLIENT_BONUS` (default 25) per lead the VA called who paid within 60 days.
+`VA_PAY_SUMMARY_ENABLED=1` texts you the summary Monday at 9 AM.
+Nothing is paid automatically.
+
+## Tests
+
+```
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest
+```

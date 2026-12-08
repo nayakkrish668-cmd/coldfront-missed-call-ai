@@ -30,6 +30,7 @@ is capped at a few turns so a stray demo call can't run up an API bill.
 
 import os
 import re
+import sys
 import time
 import sqlite3
 import datetime
@@ -45,6 +46,8 @@ from twilio.rest import Client
 from twilio.base.exceptions import TwilioException
 from anthropic import Anthropic, APIError
 import stripe
+
+import automations
 
 app = Flask(__name__)
 
@@ -1298,6 +1301,12 @@ def build_onboarding_system_prompt(thread: dict) -> str:
             "sentences: the one remaining step is forwarding unanswered calls on their business line to their "
             "new ColdFront number (shown in the earlier texts), and Krish will text exact carrier steps.\n\n"
         )
+        if automations.base.flag("AUTO_FORWARDING_ENABLED"):
+            done_note = done_note.replace(
+                "and Krish will text exact carrier steps.",
+                "and if they reply with their phone company's name they'll get the exact steps automatically, "
+                "then reply DONE for a test call.",
+            )
     return done_note + f"""You are ColdFront Studio's AI assistant, texting {customer_name}, who JUST PAID for the \
 {tier} plan for their business, {business}. They're already a customer now, not a lead — this \
 conversation is onboarding, not selling.
@@ -1617,13 +1626,14 @@ def complete_onboarding(phone: str, thread: dict, info: dict):
                 f"You're almost set! Your ColdFront number is {display_number}. You keep your current "
                 "business number; customers never see this one. One last step: set your business line to "
                 f"forward UNANSWERED calls to {display_number} (most phone companies do this with a short "
-                "dial code or a setting in your phone or VoIP app). Reply with your phone company's name "
-                "and Krish will text you the exact steps. Text-back switches on once carrier registration "
+                f"dial code or a setting in your phone or VoIP app). {automations.forwarding_prompt_line(display_number)} "
+                "Text-back switches on once carrier registration "
                 f"clears, usually within a day or two. Your {TRIAL_LENGTH_DAYS}-day trial starts counting "
                 "from right now, not from when you paid.",
                 TWILIO_NUMBER,
             )
             append_message(phone, "assistant", "[auto-provisioning confirmation sent]")
+            automations.on_client_provisioned(phone, new_number, business_phone, business)
             send_intake_form_link(phone)
             if plan in (PLAN_GROWTH, PLAN_FULL):
                 send_growth_howto(forward_to, new_number)
@@ -1903,6 +1913,11 @@ def voice_demo_respond():
 def voice():
     caller = request.form.get("From", "unknown")
     to_number = request.form.get("To", "")
+    if automations.handle_forwarding_test_call(caller, to_number):
+        # Our own forwarding test call came through: nothing to say, hang up.
+        test_vr = VoiceResponse()
+        test_vr.hangup()
+        return Response(str(test_vr), mimetype="text/xml")
     client = resolve_client(to_number, caller)
     log_event("incoming_call", caller=caller, business=client["business_name"])
 
@@ -2142,6 +2157,12 @@ def sms():
             set_consent(caller, True)
             log_event("onboarding_sms_opt_in_via_text", caller=caller)
             resp.message("You're resubscribed to ColdFront Studio texts. Reply STOP at any time to opt out.")
+            return Response(str(resp), mimetype="text/xml")
+        auto_reply = automations.handle_onboarding_text(caller, body)
+        if auto_reply:
+            append_message(caller, "user", body)
+            append_message(caller, "assistant", auto_reply)
+            resp.message(auto_reply)
             return Response(str(resp), mimetype="text/xml")
         try:
             reply_text = ai_onboarding_reply(caller, body, onboarding_thread)
@@ -2715,6 +2736,7 @@ def stripe_webhook():
         notify_owner_of_new_customer(business, tier, email, raw_phone, amount_total)
 
         customer_e164 = _normalize_us_phone(raw_phone)
+        automations.on_checkout_completed(session, business, customer_e164 or "", email)
         if customer_e164:
             try:
                 opening_text = kickoff_onboarding(
@@ -3561,6 +3583,7 @@ def run_periodic_jobs(now: datetime.datetime | None = None):
                 and local.hour >= 10
                 and claim_request_once(f"review_check:{client['twilio_number']}:{local.date().isoformat()}")):
             check_reviews(client)
+    automations.run_jobs(now)
 
 
 _scheduler_started = False
@@ -4098,6 +4121,13 @@ def admin_content():
 Business Profile (Add update). Read each one first: the AI is told not to invent prices or claims, but check anyway.</p>
 {''.join(sections) or '<p>No clients yet.</p>'}
 </body></html>"""
+
+
+# Automations (forwarding setup, texting registration, VA log, reply bot,
+# outreach, proof, watchdog, referrals). Everything that reaches the outside
+# world is behind an env flag that defaults off: see /admin/automations.
+automations.init(sys.modules[__name__])
+automations.register_routes(app)
 
 
 if __name__ == "__main__":

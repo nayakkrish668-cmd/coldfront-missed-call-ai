@@ -1504,9 +1504,16 @@ def release_client_number(twilio_number: str, business: str):
 
 
 TRIAL_LENGTH_DAYS = 7
+# Launch offer (first 5 "founding" shops): 60 days free from go-live, then
+# $397/mo. Must match trial_period_days on the launch Stripe Payment Link.
+LAUNCH_TRIAL_LENGTH_DAYS = 60
 
 
-def extend_trial_to_full_term(subscription_id: str, business: str):
+def trial_days_for_tier(tier: str) -> int:
+    return LAUNCH_TRIAL_LENGTH_DAYS if "launch offer" in (tier or "").lower() else TRIAL_LENGTH_DAYS
+
+
+def extend_trial_to_full_term(subscription_id: str, business: str, days: int = TRIAL_LENGTH_DAYS):
     """Pushes the subscription's trial_end out to exactly 7 days from RIGHT
     NOW — the moment call forwarding actually goes live — instead of 7 days
     from the moment they paid. Without this, a customer whose onboarding Q&A
@@ -1519,7 +1526,7 @@ def extend_trial_to_full_term(subscription_id: str, business: str):
         log_event("trial_extension_skipped", business=business, reason="no_key_or_sub_id")
         return
     try:
-        new_trial_end = int(time.time()) + TRIAL_LENGTH_DAYS * 86400
+        new_trial_end = int(time.time()) + days * 86400
         stripe.Subscription.modify(subscription_id, trial_end=new_trial_end)
         log_event("trial_extended", business=business, subscription_id=subscription_id, new_trial_end=new_trial_end)
     except stripe.error.StripeError as exc:
@@ -1597,7 +1604,8 @@ def complete_onboarding(phone: str, thread: dict, info: dict):
     # it. Not perfect when it falls back to manual (their forwarding may
     # not actually go live the instant this fires), but "now + 7 days"
     # beats "never extended."
-    extend_trial_to_full_term(thread.get("subscription_id", ""), business)
+    extend_trial_to_full_term(thread.get("subscription_id", ""), business,
+                              trial_days_for_tier(thread.get("tier", "")))
 
     new_number = provision_client_number(
         business, trade, forward_to, thread.get("subscription_id", ""),
@@ -1628,7 +1636,7 @@ def complete_onboarding(phone: str, thread: dict, info: dict):
                 f"forward UNANSWERED calls to {display_number} (most phone companies do this with a short "
                 f"dial code or a setting in your phone or VoIP app). {automations.forwarding_prompt_line(display_number)} "
                 "Text-back switches on once carrier registration "
-                f"clears, usually within a day or two. Your {TRIAL_LENGTH_DAYS}-day trial starts counting "
+                f"clears, usually within a day or two. Your {trial_days_for_tier(thread.get('tier', ''))}-day free trial starts counting "
                 "from right now, not from when you paid.",
                 TWILIO_NUMBER,
             )
@@ -2691,7 +2699,7 @@ PAYMENT_LINK_TIERS = {
     "plink_1UQbcFHAFB70lN9eGmYKOKLL": "Starter ($397/mo)",
     "plink_1UQbcHHAFB70lN9e7I2PWrGd": "Growth ($697/mo)",
     # Launch offer: Starter price, no setup fee, capped at 5 sign-ups in Stripe.
-    "plink_1Uk8XIHAFB70lN9eoBC55BsZ": "Starter - Launch Offer ($397/mo, no setup fee)",
+    "plink_1Uk8XIHAFB70lN9eoBC55BsZ": "Starter - Launch Offer (60 days free, then $397/mo)",
 }
 
 

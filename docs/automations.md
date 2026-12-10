@@ -71,18 +71,26 @@ unsubscribe list. Review and send drafts at `/admin/replies`.
 
 `OUTREACH_LEAD_PULL_ENABLED=1` (needs `GOOGLE_PLACES_API_KEY`; Places bills
 past its free tier): weekdays at 7 AM Eastern, pulls up to
-`OUTREACH_PULL_PER_DAY` (default 60) new HVAC shops across `OUTREACH_METROS`
+`OUTREACH_PULL_PER_DAY` (default 60) new shops across `OUTREACH_METROS`
 (default `Atlanta, GA; Jacksonville, FL; Tampa, FL; Orlando, FL; Charlotte, NC`)
-and finds the contact email published on each shop's own site. The VA's list
+and finds the contact email published on each shop's own site. Trades come
+from `OUTREACH_TRADES` as `tag=Places search` pairs (default
+`hvac=HVAC contractor; plumbing=plumber`); the day's pull is split evenly
+between them and every lead is tagged with its trade. The VA's list
 of shops to call is at `/va/call-list`.
 
 `OUTREACH_SEND_ENABLED=1` (needs `INSTANTLY_API_KEY`, `INSTANTLY_CAMPAIGN_ID`):
 weekdays at 8 AM Eastern, adds up to `OUTREACH_DAILY_CAP` (default 30) leads to
 the Instantly campaign, which does the actual sending, follow-ups and
-unsubscribe link. Each lead carries `secret_shopper_line` and `city`. A lead
+unsubscribe link. Each trade sends from its own campaign so the wording fits:
+`INSTANTLY_CAMPAIGN_ID` is HVAC, `INSTANTLY_CAMPAIGN_ID_PLUMBING` is plumbing
+(any trade: `INSTANTLY_CAMPAIGN_ID_<TRADE>`). A trade with no campaign set
+just waits; its leads are never put in another trade's campaign. The daily cap
+is split evenly between trades that have a campaign. Each lead carries
+`secret_shopper_line`, `city` and `trade`. A lead
 waits up to `OUTREACH_VA_WAIT_DAYS` (default 3) for the VA's call, and at least
 an hour after it. Unsubscribed, do-not-call and wrong-number leads are skipped.
-Import leads from the Mac scripts as a CSV at `/admin/outreach`.
+Import leads from the Mac scripts as a CSV at `/admin/outreach` (optional `trade` column, default `hvac`).
 
 ## 5. Proof engine
 

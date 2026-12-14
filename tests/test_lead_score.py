@@ -173,3 +173,41 @@ def test_missing_key_marks_run_failed(env, monkeypatch):
     with ls.base.db() as conn:
         row = conn.execute("SELECT * FROM lead_score_runs WHERE id = ?", (run_id,)).fetchone()
     assert row["status"] == "failed" and "GOOGLE_PLACES_API_KEY" in row["error"]
+
+
+def test_other_trades_and_suppliers_skipped():
+    other = "other trade, not HVAC"
+    for name in ["Raymond's Roofing LLC", "Compass Electric", "Delta Wye Electrical Solutions",
+                 "AJ Certified Plumbing", "Potate's Douglasville Appliance", "Billy's Handyman Services LLC",
+                 "JustFixToday - Handyman Services | AC Repair", "Disaster Recovery Specialists",
+                 "Integrity Air and Home Inspection of Metro Atlanta"]:
+        assert ls.skip_reason(place("p1", name)) == other, name
+    assert ls.skip_reason(place("p2", "Peach Services", primaryType="electrician")) == other
+    for name in ["Home Run Heating, Cooling and Electrical", "HVAC Guyz & Plumbing Inc",
+                 "Forsyth Appliance Heating & Air", "A Plus Heating Cooling & Remodeling LLC",
+                 "Peach Services", "Scarangello Heating, AC & Plumbing"]:
+        assert ls.skip_reason(place("p3", name)) == "", name
+    supply = "supply house, not a contractor"
+    assert ls.skip_reason(place("p4", "Mingledorff's - Conyers")) == supply
+    assert ls.skip_reason(place("p5", "Cumming MEC", site="https://www.mingledorffs.com/")) == supply
+    assert ls.skip_reason(place("p6", "Price Industries Inc.")) == supply
+
+
+def test_titles_are_not_owner_names():
+    for bad in ["Senior Vice", "Electrician Direct", "Forsyth County", "General Manager"]:
+        assert not ls._ok_name(bad, "Peach HVAC"), bad
+    assert ls._ok_name("Rusty Moses", "Oak Hill Heating")
+
+
+def test_vendor_email_dropped_and_shop_email_kept():
+    pages = {"https://peachhvac.com": "support@allcontractormarketing.com info@www.thompsongo.com"}
+    assert ls.pick_email(pages, "https://peachhvac.com", "")[0] == ""
+    pages["https://peachhvac.com/contact"] = "peachhvac@gmail.com"
+    assert ls.pick_email(pages, "https://peachhvac.com", "")[:2] == ("peachhvac@gmail.com", "personal")
+
+
+def test_same_phone_kept_once():
+    a = place("p1", "AAAC Service Heating and Air", reviews=40)
+    b = place("p2", "AAAC Service Heating and Air", reviews=37, nationalPhoneNumber=a["nationalPhoneNumber"])
+    leads, skipped = ls.score_places([a, b], "Atlanta, GA", fetch=fake_fetch({}))
+    assert len(leads) == 1 and skipped["same shop listed twice"] == 1

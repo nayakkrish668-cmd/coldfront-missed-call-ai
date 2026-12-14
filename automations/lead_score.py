@@ -81,7 +81,18 @@ FRANCHISES = re.compile(r"\b(?:one hour (?:heating|air)|ars(?:\b|/)|rescue roote
                         r"neighborly|service champions|tempo air|wm\. ?ward|1-800|express services)\b")
 # Distributors and supply houses show up in "HVAC contractor" searches.
 NOT_CONTRACTOR = ("supply", "supplies", "distribut", "wholesale", "parts", "ferguson", "johnstone", "watsco",
-                  "gemaire", "baker distributing", "shearer", "united refrigeration", "insulation")
+                  "gemaire", "baker distributing", "shearer", "united refrigeration", "insulation", "mingledorff",
+                  "price industries", "carrier enterprise", "russell sigler", "behler-young", "lennox pros")
+# Other trades turn up in HVAC searches. Skip them unless the name also says HVAC.
+OTHER_TRADE = re.compile(r"\b(?:roof\w*|electric\w*|plumb\w*|appliance\w*|paint\w*|drywall|remodel\w*|"
+                         r"pest|landscap\w*|garage doors?|pools?|solar|restoration|water damage|septic|"
+                         r"locksmith\w*|construction|builders?)\b")
+HVAC_WORDS = re.compile(r"\b(?:heat\w*|air|a/?c|hvac\w*|cool\w*|mechanical|comfort|climate|temp\w*|"
+                        r"refrigerat\w*|furnace\w*|ducts?|conditioning|aire?)\b")
+# Never an HVAC lead, whatever else the name says.
+NEVER_HVAC = re.compile(r"\b(?:handyman|handymen|disaster|inspections?|inspector)\b")
+OTHER_TRADE_TYPES = {"roofing_contractor", "electrician", "plumber", "painter", "general_contractor",
+                     "locksmith", "moving_company"}
 NOT_CONTRACTOR_TYPES = {"hardware_store", "home_improvement_store", "store", "wholesaler"}
 
 PAIN = [
@@ -148,7 +159,12 @@ NOT_NAMES = {"heating", "air", "cooling", "conditioning", "plumbing", "services"
              "and", "of", "we", "us", "you", "your", "they", "he", "she", "it", "this", "that", "very", "great",
              "best", "highly", "thank", "thanks", "they're", "google", "facebook", "review", "reviews", "north",
              "south", "east", "west", "florida", "carolina", "charlotte", "tampa", "orlando", "jacksonville",
-             "read", "more", "learn", "meet", "click", "here", "today", "now", "unit", "system", "a/c", "ac"}
+             "read", "more", "learn", "meet", "click", "here", "today", "now", "unit", "system", "a/c", "ac",
+             "senior", "vice", "director", "manager", "general", "chief", "executive", "officer", "operations",
+             "sales", "marketing", "technician", "tech", "electrician", "plumber", "contractor", "direct",
+             "county", "city", "residential", "commercial", "emergency", "licensed", "certified", "insured",
+             "electric", "electrical", "roofing", "appliance", "solutions", "systems", "group", "partner",
+             "partners", "staff", "crew", "leadership", "management", "vp", "ceo", "coo", "cfo", "co"}
 
 
 # ---------------------------------------------------------------- Places
@@ -207,8 +223,13 @@ def skip_reason(place: dict, state: str = "") -> str:
         return "over 300 reviews"
     if FRANCHISES.search(name):
         return "franchise or chain"
-    if any(w in name for w in NOT_CONTRACTOR) or place.get("primaryType") in NOT_CONTRACTOR_TYPES:
+    site = (place.get("websiteUri") or "").lower()
+    if (any(w in name or w.replace(" ", "") in site for w in NOT_CONTRACTOR)
+            or place.get("primaryType") in NOT_CONTRACTOR_TYPES):
         return "supply house, not a contractor"
+    if NEVER_HVAC.search(name) or (not HVAC_WORDS.search(name) and (
+            OTHER_TRADE.search(name) or place.get("primaryType") in OTHER_TRADE_TYPES)):
+        return "other trade, not HVAC"
     addr = place.get("formattedAddress") or ""
     if state and f", {state} " not in addr and not addr.endswith(f", {state}"):
         return "outside the state"
@@ -359,6 +380,10 @@ def emails_on(pages: dict[str, str]) -> list[tuple[str, str]]:
     return found
 
 
+VENDOR_MAIL = re.compile(r"market|sites?\b|sites\.|web|seo|digital|media|agency|design|wix|godaddy|squarespace|"
+                         r"weebly|hibu|yodle|scorpion|thryv|yext|birdeye|podium|jobber|housecall")
+
+
 def pick_email(pages: dict[str, str], website: str, owner: str) -> tuple[str, str, str]:
     """(email, kind, page found on). kind: owner, business, personal or other."""
     host = (urllib.parse.urlparse(website or "").hostname or "").removeprefix("www.")
@@ -376,6 +401,8 @@ def pick_email(pages: dict[str, str], website: str, owner: str) -> tuple[str, st
             rank, kind = 2, "business"
         elif domain in FREE_MAIL:
             rank, kind = 3, "personal"
+        elif domain.startswith("www.") or VENDOR_MAIL.search(domain):
+            continue  # web designer's or marketing agency's address, not the shop's
         else:
             rank, kind = 4, "other"
         if rank < best_rank:
@@ -498,7 +525,15 @@ def score_places(places: list[dict], metro: str, fetch=None, workers: int = 8) -
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         leads = list(pool.map(lambda p: _safe_enrich(p, metro, fetch), keep))
     leads.sort(key=lambda x: (-x["score"], -x["review_count"]))
-    return leads, skipped
+    seen, unique = set(), []
+    for l in leads:
+        digits = re.sub(r"\D", "", l.get("phone") or "")[-10:]
+        if digits and digits in seen:
+            skipped["same shop listed twice"] = skipped.get("same shop listed twice", 0) + 1
+            continue
+        seen.add(digits)
+        unique.append(l)
+    return unique, skipped
 
 
 CSV_COLUMNS = ["rank", "score", "business", "owner", "owner_source", "email", "email_kind", "phone", "website",

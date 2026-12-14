@@ -87,6 +87,21 @@ METRO_TOWNS = {
     "Savannah, GA": ["Pooler", "Richmond Hill", "Rincon", "Port Wentworth", "Garden City", "Tybee Island",
                      "Guyton", "Springfield", "Hinesville", "Bloomingdale", "Wilmington Island", "Midway",
                      "Thunderbolt"],
+    "Charleston, SC": ["North Charleston", "Mount Pleasant", "Summerville", "Goose Creek", "Hanahan",
+                       "Ladson", "Moncks Corner", "James Island", "Johns Island", "West Ashley", "Isle of Palms",
+                       "Folly Beach", "Ravenel", "Walterboro"],
+    "Greenville, SC": ["Spartanburg", "Greer", "Simpsonville", "Mauldin", "Easley", "Anderson", "Taylors",
+                       "Fountain Inn", "Travelers Rest", "Piedmont", "Duncan", "Boiling Springs", "Clemson",
+                       "Seneca", "Pickens"],
+    "Knoxville, TN": ["Maryville", "Alcoa", "Oak Ridge", "Farragut", "Lenoir City", "Powell", "Sevierville",
+                      "Seymour", "Clinton", "Loudon", "Morristown", "Jefferson City", "Halls Crossroads"],
+    "Chattanooga, TN": ["Hixson", "Ooltewah", "East Ridge", "Red Bank", "Signal Mountain", "Soddy-Daisy",
+                        "Collegedale", "Cleveland", "Harrison", "Lookout Mountain", "Apison"],
+    "Huntsville, AL": ["Madison", "Decatur", "Athens", "Hazel Green", "Meridianville", "Harvest", "Owens Cross Roads",
+                       "New Market", "Scottsboro", "Hartselle", "Arab", "Guntersville"],
+    "Greensboro, NC": ["Winston-Salem", "High Point", "Burlington", "Kernersville", "Asheboro", "Thomasville",
+                       "Lexington", "Clemmons", "Summerfield", "Oak Ridge", "Jamestown", "Graham", "Mebane",
+                       "Reidsville"],
 }
 
 # National brands, franchises and big chains: corporate decides, so skip them.

@@ -131,7 +131,8 @@ python -m pytest
 `/admin/leads/scored` (no switch: it only runs when you press **Run scored pull**, and it never sends anything).
 
 Pick a metro and press the button. Metros: Atlanta, Jacksonville, Tampa,
-Orlando, Charlotte, Nashville, Birmingham, Raleigh, Columbia SC and Savannah.
+Orlando, Charlotte, Nashville, Birmingham, Raleigh, Columbia SC, Savannah,
+Charleston, Greenville SC, Knoxville, Chattanooga, Huntsville and Greensboro.
 Google Places searches HVAC contractors in the metro and its towns, then every
 shop is scored 0 to 100:
 

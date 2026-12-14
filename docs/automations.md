@@ -130,8 +130,10 @@ python -m pytest
 
 `/admin/leads/scored` (no switch: it only runs when you press **Run scored pull**, and it never sends anything).
 
-Pick a metro and press the button. Google Places searches HVAC contractors in the
-metro and its towns, then every shop is scored 0 to 100:
+Pick a metro and press the button. Metros: Atlanta, Jacksonville, Tampa,
+Orlando, Charlotte, Nashville, Birmingham, Raleigh, Columbia SC and Savannah.
+Google Places searches HVAC contractors in the metro and its towns, then every
+shop is scored 0 to 100:
 
 | Signal | Points |
 |---|---|
@@ -162,6 +164,10 @@ first. That sends nothing; emails only go when `OUTREACH_SEND_ENABLED=1`.
 Atmosphere" type: 1,000 free a month, then $40 per 1,000. Each page of 20
 results is one search. A metro takes about 120. The page refuses to start a
 run that would pass `LEAD_SCORE_MONTHLY_SEARCHES` (default 900) this month.
+
+**Memory:** website checks run 3 sites at a time and keep at most 300 KB of a
+page, because 8 at a time pushed the Render instance past its memory limit and
+restarted the app (missed-call line included). Run one metro at a time.
 
 Command line, same thing without saving (needs `GOOGLE_PLACES_API_KEY`):
 `python -m automations.lead_score "Atlanta, GA" atlanta.csv 120`

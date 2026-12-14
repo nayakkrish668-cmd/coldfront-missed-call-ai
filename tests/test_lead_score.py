@@ -241,3 +241,43 @@ def test_dead_run_stops_blocking_new_runs(env, monkeypatch):
     # a run that just started still blocks
     run2, err2 = ls.start_run("Tampa, FL", 10, background=False)
     assert run2 == 0 and "already going" in err2
+
+
+def test_new_metros_search_in_their_own_state():
+    for metro in ("Nashville, TN", "Birmingham, AL", "Raleigh, NC", "Columbia, SC", "Savannah, GA"):
+        assert metro in ls.METRO_TOWNS and len(ls.METRO_TOWNS[metro]) >= 10
+    calls = []
+
+    def http(method, url, body, headers):
+        calls.append(body["textQuery"])
+        return {}
+    ls.collect_places("Columbia, SC", "key", max_searches=3, http=http)
+    assert calls == ["HVAC contractor in Columbia, SC", "HVAC contractor in Lexington, SC", "HVAC contractor in Irmo, SC"]
+
+
+def test_big_pages_are_cut_short(monkeypatch):
+    class Body:
+        headers = {"Content-Type": "text/html"}
+
+        def __init__(self):
+            self.sent = 0
+
+        def read(self, n):
+            if self.sent > 5_000_000:
+                return b""
+            self.sent += n
+            return b"a" * n
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+    monkeypatch.setattr(ls.urllib.request, "urlopen", lambda req, timeout=10: Body())
+    assert len(ls._get("https://big.example")) <= ls.PAGE_BYTES
+
+
+def test_website_checks_stay_few_at_a_time():
+    import inspect
+    assert ls.SITE_WORKERS <= 3
+    assert inspect.signature(ls.score_places).parameters["workers"].default == ls.SITE_WORKERS

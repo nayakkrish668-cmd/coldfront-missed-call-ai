@@ -102,6 +102,18 @@ METRO_TOWNS = {
     "Greensboro, NC": ["Winston-Salem", "High Point", "Burlington", "Kernersville", "Asheboro", "Thomasville",
                        "Lexington", "Clemmons", "Summerfield", "Oak Ridge", "Jamestown", "Graham", "Mebane",
                        "Reidsville"],
+    "Augusta, GA": ["Evans", "Martinez", "Grovetown", "Appling", "Hephzibah", "Thomson", "Waynesboro", "Harlem",
+                    "Blythe", "Wrens", "Louisville", "Lincolnton"],
+    "Macon, GA": ["Warner Robins", "Perry", "Milledgeville", "Forsyth", "Byron", "Centerville", "Gray",
+                  "Fort Valley", "Kathleen", "Bonaire", "Dublin", "Cochran"],
+    "Montgomery, AL": ["Prattville", "Millbrook", "Wetumpka", "Pike Road", "Tallassee", "Auburn", "Opelika", "Troy",
+                       "Selma", "Clanton", "Greenville", "Eclectic"],
+    "Wilmington, NC": ["Leland", "Hampstead", "Carolina Beach", "Southport", "Shallotte", "Burgaw", "Jacksonville",
+                       "Sneads Ferry", "Wallace", "Ocean Isle Beach", "Whiteville", "Surf City"],
+    "Asheville, NC": ["Hendersonville", "Weaverville", "Arden", "Fletcher", "Black Mountain", "Waynesville", "Canton",
+                      "Brevard", "Candler", "Marshall", "Mills River", "Marion"],
+    "Myrtle Beach, SC": ["Conway", "North Myrtle Beach", "Surfside Beach", "Murrells Inlet", "Little River", "Loris",
+                         "Georgetown", "Pawleys Island", "Carolina Forest", "Socastee", "Aynor", "Garden City"],
 }
 
 # National brands, franchises and big chains: corporate decides, so skip them.

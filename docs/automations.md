@@ -125,3 +125,43 @@ Nothing is paid automatically.
 pip install -r requirements.txt -r requirements-dev.txt
 python -m pytest
 ```
+
+## Scored lead pull
+
+`/admin/leads/scored` (no switch: it only runs when you press **Run scored pull**, and it never sends anything).
+
+Pick a metro and press the button. Google Places searches HVAC contractors in the
+metro and its towns, then every shop is scored 0 to 100:
+
+| Signal | Points |
+|---|---|
+| Google reviews about phone trouble (never called back, voicemail, nobody answers, couldn't get through). 5-star reviews ignored, 4-star count half | up to 45 |
+| 30 to 150 reviews (20-29 or 151-300 get 8) | 15 |
+| Website has no live chat / no online booking / no answering service | 10 / 10 / 5 |
+| Family or locally owned, or owner named | 5 |
+| Email found (owner or staff address 15, info@ style 10) | 15 |
+| Rating 4.0+ | 5 |
+
+Dropped before scoring: under 20 or over 300 reviews, franchises and national
+brands (One Hour, ARS, Service Experts, Aire Serv...), supply houses, closed
+shops, no phone, other states.
+
+Owner name comes from the shop's about/contact/team pages, or a Google review
+that names the owner (first name only). Email comes from the same pages,
+including Cloudflare-hidden addresses; an address on the shop's own domain
+that matches the owner wins.
+
+Each lead gets a `first_line` for the email from its own strongest signal, and
+`review_quote` shows the review it came from so you can check it.
+
+**Download:** `CSV` link on each run. **Use:** open a run and press **Add** to
+copy the top leads (with email, above a score) into the outreach list, best
+first. That sends nothing; emails only go when `OUTREACH_SEND_ENABLED=1`.
+
+**Cost:** reviews make each search Google's "Text Search Enterprise +
+Atmosphere" type: 1,000 free a month, then $40 per 1,000. Each page of 20
+results is one search. A metro takes about 120. The page refuses to start a
+run that would pass `LEAD_SCORE_MONTHLY_SEARCHES` (default 900) this month.
+
+Command line, same thing without saving (needs `GOOGLE_PLACES_API_KEY`):
+`python -m automations.lead_score "Atlanta, GA" atlanta.csv 120`

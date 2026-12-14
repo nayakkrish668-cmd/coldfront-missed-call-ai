@@ -211,3 +211,33 @@ def test_same_phone_kept_once():
     b = place("p2", "AAAC Service Heating and Air", reviews=37, nationalPhoneNumber=a["nationalPhoneNumber"])
     leads, skipped = ls.score_places([a, b], "Atlanta, GA", fetch=fake_fetch({}))
     assert len(leads) == 1 and skipped["same shop listed twice"] == 1
+
+
+def test_slow_websites_cannot_hold_up_a_run(monkeypatch):
+    import time as _time
+    monkeypatch.setattr(ls, "SITES_SECONDS", 0.3)
+
+    def slow(url):
+        _time.sleep(2)
+        return ""
+    t0 = _time.monotonic()
+    leads, _ = ls.score_places([place("p1", "Peach HVAC")], "Atlanta, GA", fetch=slow, workers=1)
+    assert _time.monotonic() - t0 < 1.5
+    assert len(leads) == 1 and "no website" not in leads[0]["reasons"]
+
+
+def test_dead_run_stops_blocking_new_runs(env, monkeypatch):
+    from automations import base
+    old = base.iso(base.utcnow() - __import__("datetime").timedelta(minutes=45))
+    with base.db() as conn:
+        conn.execute("INSERT INTO lead_score_runs (metro, status, searches, started_at) VALUES (?, ?, ?, ?)",
+                     ("Orlando, FL", "checking websites", 52, old))
+        conn.commit()
+    monkeypatch.setattr(ls, "execute_run", lambda *a, **k: None)
+    run_id, err = ls.start_run("Charlotte, NC", 10, background=False)
+    assert err == "" and run_id
+    with base.db() as conn:
+        assert conn.execute("SELECT status FROM lead_score_runs WHERE metro = 'Orlando, FL'").fetchone()[0] == "failed"
+    # a run that just started still blocks
+    run2, err2 = ls.start_run("Tampa, FL", 10, background=False)
+    assert run2 == 0 and "already going" in err2

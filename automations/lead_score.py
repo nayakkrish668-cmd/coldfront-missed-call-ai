@@ -114,6 +114,16 @@ METRO_TOWNS = {
                       "Brevard", "Candler", "Marshall", "Mills River", "Marion"],
     "Myrtle Beach, SC": ["Conway", "North Myrtle Beach", "Surfside Beach", "Murrells Inlet", "Little River", "Loris",
                          "Georgetown", "Pawleys Island", "Carolina Forest", "Socastee", "Aynor", "Garden City"],
+    "Columbus, GA": ["Fortson", "Midland", "Cataula", "Hamilton", "Pine Mountain", "Ellerslie", "Upatoi", "Cusseta",
+                     "Buena Vista", "Manchester", "LaGrange", "West Point"],
+    "Mobile, AL": ["Daphne", "Fairhope", "Spanish Fort", "Saraland", "Semmes", "Theodore", "Foley", "Gulf Shores",
+                   "Bay Minette", "Satsuma", "Grand Bay", "Robertsdale"],
+    "Fayetteville, NC": ["Hope Mills", "Spring Lake", "Raeford", "Lumberton", "Sanford", "Dunn", "Lillington",
+                         "Clinton", "Southern Pines", "Pinehurst", "Aberdeen", "Laurinburg"],
+    "Athens, GA": ["Watkinsville", "Winterville", "Bogart", "Commerce", "Jefferson", "Madison", "Monroe", "Winder",
+                   "Danielsville", "Comer", "Royston", "Elberton"],
+    "Florence, SC": ["Darlington", "Hartsville", "Lake City", "Marion", "Mullins", "Dillon", "Timmonsville",
+                     "Bennettsville", "Kingstree", "Lamar", "Johnsonville", "Cheraw"],
 }
 
 # National brands, franchises and big chains: corporate decides, so skip them.

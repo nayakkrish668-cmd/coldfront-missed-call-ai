@@ -72,6 +72,21 @@ METRO_TOWNS = {
     "Charlotte, NC": ["Concord", "Gastonia", "Huntersville", "Matthews", "Mint Hill", "Mooresville", "Cornelius",
                       "Indian Trail", "Monroe", "Kannapolis", "Harrisburg", "Belmont", "Fort Mill", "Rock Hill",
                       "Lake Wylie", "Pineville", "Statesville", "Salisbury", "Denver", "Waxhaw"],
+    "Nashville, TN": ["Franklin", "Brentwood", "Murfreesboro", "Hendersonville", "Gallatin", "Mount Juliet",
+                      "Lebanon", "Smyrna", "La Vergne", "Spring Hill", "Goodlettsville", "Clarksville", "Dickson",
+                      "Nolensville", "White House", "Springfield", "Columbia", "Antioch"],
+    "Birmingham, AL": ["Hoover", "Vestavia Hills", "Homewood", "Mountain Brook", "Trussville", "Pelham",
+                       "Alabaster", "Helena", "Bessemer", "Gardendale", "Leeds", "Moody", "Chelsea", "Calera",
+                       "Irondale", "Center Point", "Hueytown", "Fultondale"],
+    "Raleigh, NC": ["Durham", "Cary", "Apex", "Wake Forest", "Garner", "Holly Springs", "Fuquay-Varina",
+                    "Knightdale", "Wendell", "Clayton", "Morrisville", "Chapel Hill", "Smithfield", "Youngsville",
+                    "Rolesville", "Angier", "Louisburg", "Zebulon"],
+    "Columbia, SC": ["Lexington", "Irmo", "West Columbia", "Cayce", "Chapin", "Blythewood", "Elgin", "Camden",
+                     "Batesburg-Leesville", "Gilbert", "Hopkins", "Forest Acres", "Lugoff", "Swansea",
+                     "Orangeburg"],
+    "Savannah, GA": ["Pooler", "Richmond Hill", "Rincon", "Port Wentworth", "Garden City", "Tybee Island",
+                     "Guyton", "Springfield", "Hinesville", "Bloomingdale", "Wilmington Island", "Midway",
+                     "Thunderbolt"],
 }
 
 # National brands, franchises and big chains: corporate decides, so skip them.
@@ -281,6 +296,8 @@ def owner_from_reviews(reviews: list[dict]) -> str:
 PAGE_SECONDS = 20         # most a single page fetch may take
 SITES_SECONDS = 600       # most the website checks for one run may take
 STALE_MINUTES = 20        # a run still going after this has died (app restart) and stops blocking new runs
+PAGE_BYTES = 300_000      # most of one page kept; owner names and emails sit near the top or in the footer
+SITE_WORKERS = 3          # websites checked at once; 8 pushed the Render instance past its memory limit
 
 
 def _get(url: str, timeout: int = 10) -> str:
@@ -293,8 +310,8 @@ def _get(url: str, timeout: int = 10) -> str:
         if "html" not in (r.headers.get("Content-Type") or "html"):
             return ""
         chunks, size = [], 0
-        while size < 800_000 and time.monotonic() < deadline:  # a slow site can't hold a worker forever
-            chunk = r.read(65_536)
+        while size < PAGE_BYTES and time.monotonic() < deadline:  # a slow site can't hold a worker forever
+            chunk = r.read(min(65_536, PAGE_BYTES - size))
             if not chunk:
                 break
             chunks.append(chunk)
@@ -525,7 +542,7 @@ def _safe_enrich(place: dict, metro: str, fetch=None) -> dict:
         return enrich(place, metro, lambda url: (_ for _ in ()).throw(OSError("skipped")))
 
 
-def score_places(places: list[dict], metro: str, fetch=None, workers: int = 8) -> tuple[list[dict], dict]:
+def score_places(places: list[dict], metro: str, fetch=None, workers: int = SITE_WORKERS) -> tuple[list[dict], dict]:
     """Ranked leads, best first, and a count of why the rest were skipped."""
     state = state_of(metro)
     skipped: dict[str, int] = {}

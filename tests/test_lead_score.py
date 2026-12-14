@@ -244,7 +244,8 @@ def test_dead_run_stops_blocking_new_runs(env, monkeypatch):
 
 
 def test_new_metros_search_in_their_own_state():
-    for metro in ("Nashville, TN", "Birmingham, AL", "Raleigh, NC", "Columbia, SC", "Savannah, GA"):
+    for metro in ("Nashville, TN", "Birmingham, AL", "Raleigh, NC", "Columbia, SC", "Savannah, GA", "Charleston, SC",
+                  "Greenville, SC", "Knoxville, TN", "Chattanooga, TN", "Huntsville, AL", "Greensboro, NC"):
         assert metro in ls.METRO_TOWNS and len(ls.METRO_TOWNS[metro]) >= 10
     calls = []
 

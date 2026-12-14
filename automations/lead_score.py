@@ -162,7 +162,10 @@ ANSWERING_MARKERS = ("answering service", "ai receptionist", "virtual receptioni
 OWNER_RUN_MARKERS = ("family owned", "family-owned", "locally owned", "locally-owned", "owner operated",
                      "owner-operated", "family business", "veteran owned", "veteran-owned")
 
-EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+# Bounded lengths keep the scan linear: an unbounded local part made a long
+# base64 image in a page take hours to scan, which froze a whole run.
+EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}\b")
+DATA_URI = re.compile(r"data:[a-z/+.-]+;base64,[A-Za-z0-9+/=]+", re.I)
 JUNK_EMAIL = ("example.", "sentry", "wixpress", "domain.com", "email.com", "yourdomain", "godaddy", "@2x", ".png",
               ".jpg", ".jpeg", ".webp", ".gif", ".svg", "noreply", "no-reply", "squarespace", "wordpress",
               "yoursite", "test@", "name@", "user@", "jane", "john.doe", "@sentry", "privacy@", "abuse@",
@@ -416,7 +419,7 @@ def decode_cfemail(hexstr: str) -> str:
 def emails_on(pages: dict[str, str]) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     for url, raw in pages.items():
-        text = html.unescape(raw).replace("%40", "@").replace("[at]", "@").replace("(at)", "@")
+        text = html.unescape(DATA_URI.sub(" ", raw)).replace("%40", "@").replace("[at]", "@").replace("(at)", "@")
         candidates = EMAIL_RE.findall(text) + [decode_cfemail(h) for h in re.findall(r'data-cfemail="([0-9a-fA-F]+)"', raw)]
         for e in candidates:
             e = e.lower().strip(".")

@@ -282,3 +282,13 @@ def test_website_checks_stay_few_at_a_time():
     import inspect
     assert ls.SITE_WORKERS <= 3
     assert inspect.signature(ls.score_places).parameters["workers"].default == ls.SITE_WORKERS
+
+
+def test_long_base64_in_a_page_scans_fast():
+    import time
+    blob = "<img src='data:image/png;base64," + "QUJD" * 100_000 + "'>" + "x" * 300_000
+    page = "<html><body>" + blob + "<a href='mailto:mike@peachhvac.com'>Mike</a></body></html>"
+    start = time.monotonic()
+    found = ls.emails_on({"https://peachhvac.com": page})
+    assert time.monotonic() - start < 2
+    assert found[0][0] == "mike@peachhvac.com"

@@ -36,6 +36,7 @@ import io
 import re
 import sys
 import threading
+import time
 import urllib.parse
 import urllib.request
 
@@ -277,15 +278,28 @@ def owner_from_reviews(reviews: list[dict]) -> str:
 
 # ---------------------------------------------------------------- website
 
+PAGE_SECONDS = 20         # most a single page fetch may take
+SITES_SECONDS = 600       # most the website checks for one run may take
+STALE_MINUTES = 20        # a run still going after this has died (app restart) and stops blocking new runs
+
+
 def _get(url: str, timeout: int = 10) -> str:
     req = urllib.request.Request(url, headers={
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
                       "Chrome/124.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml"})
+    deadline = time.monotonic() + PAGE_SECONDS
     with urllib.request.urlopen(req, timeout=timeout) as r:
         if "html" not in (r.headers.get("Content-Type") or "html"):
             return ""
-        return r.read(800_000).decode("utf-8", "ignore")
+        chunks, size = [], 0
+        while size < 800_000 and time.monotonic() < deadline:  # a slow site can't hold a worker forever
+            chunk = r.read(65_536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        return b"".join(chunks).decode("utf-8", "ignore")
 
 
 LINK_RE = re.compile(r"""href=["']([^"'#]+)["']""", re.I)
@@ -522,8 +536,12 @@ def score_places(places: list[dict], metro: str, fetch=None, workers: int = 8) -
             skipped[why] = skipped.get(why, 0) + 1
         else:
             keep.append(p)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        leads = list(pool.map(lambda p: _safe_enrich(p, metro, fetch), keep))
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    futures = [pool.submit(_safe_enrich, p, metro, fetch) for p in keep]
+    concurrent.futures.wait(futures, timeout=SITES_SECONDS)
+    no_site = lambda url: (_ for _ in ()).throw(OSError("timed out"))  # noqa: E731
+    leads = [f.result() if f.done() else enrich(p, metro, no_site) for f, p in zip(futures, keep)]
+    pool.shutdown(wait=False, cancel_futures=True)
     leads.sort(key=lambda x: (-x["score"], -x["review_count"]))
     seen, unique = set(), []
     for l in leads:
@@ -626,6 +644,11 @@ def start_run(metro: str, max_searches: int, background: bool = True, http=None,
         return 0, (f"That could go past Google's free searches: {used} used this month, cap "
                    f"{monthly_cap()}. Lower the searches or wait for next month.")
     with base.db() as conn:
+        cutoff = base.iso(base.utcnow() - datetime.timedelta(minutes=STALE_MINUTES))
+        conn.execute("UPDATE lead_score_runs SET status = 'failed', error = 'stopped before it finished', "
+                     "finished_at = ? WHERE status IN ('searching', 'checking websites') AND started_at < ?",
+                     (base.iso(base.utcnow()), cutoff))
+        conn.commit()
         if conn.execute("SELECT 1 FROM lead_score_runs WHERE status IN ('searching', 'checking websites')").fetchone():
             return 0, "A run is already going."
         cur = conn.execute("INSERT INTO lead_score_runs (metro, status, searches, started_at) VALUES (?, ?, ?, ?)",

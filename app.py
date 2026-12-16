@@ -649,6 +649,108 @@ def mark_demo_override(phone: str, business: str, trade: str):
         conn.commit()
 
 
+# ---------------------------------------------------------------------
+# Demo line: answer as the CALLER's own shop. Three layers, in order:
+#   1. Caller ID matches a shop we already know (a registered/preloaded
+#      demo_overrides row, then the scored lead list, then outreach_leads).
+#   2. No match: ask the caller to say their business name, and run the
+#      demo as that shop (saved as a demo_overrides row for this caller).
+#   3. They skip or it's unclear: the sample name in BUSINESS_NAME.
+# Layers 1 (lead-list part) and 2 are behind DEMO_NAME_MATCH_ENABLED
+# (default off), so merging this changes nothing until the flag is set.
+# ---------------------------------------------------------------------
+DEMO_LEAD_TRADE = os.environ.get("DEMO_LEAD_TRADE", "HVAC repair and installation")
+
+DEMO_ASK_NAME_PROMPT = (
+    "Thanks for calling the ColdFront Studio demo. "
+    "To hear it as your own shop, say your business name now."
+)
+DEMO_NAME_HEARD_LEAD_IN = "Got it. Here's what your customers would hear. "
+
+_SPOKEN_NAME_FILLER = re.compile(
+    r"^(?:(?:uh+|um+|so|yeah|yes|hi|hello|hey|okay|ok|well|sure)\b[\s,.]*)+",
+    re.IGNORECASE,
+)
+_SPOKEN_NAME_LEAD = re.compile(
+    r"^(?:we'?re called|we are called|it'?s called|it is called|"
+    r"(?:my|our|the) (?:business|company|shop)(?: name)?(?: is|'s)|"
+    r"(?:business|company|shop) name is|the name is|name is|"
+    r"it'?s|it is|this is|we'?re|we are|i'?m with|i am with|i'?m from|i am from|called)\s+",
+    re.IGNORECASE,
+)
+_SPOKEN_NAME_SKIPS = {
+    "no", "nope", "skip", "none", "nothing", "pass", "no thanks", "no thank you", "not sure",
+    "i don't know", "i dont know", "don't know", "dont know", "what", "huh", "sorry", "test",
+    "hello", "hi", "hey", "yes", "yeah", "okay", "ok",
+}
+
+
+def _phone_last10(raw) -> str:
+    digits = re.sub(r"\D", "", str(raw or ""))
+    return digits[-10:] if len(digits) >= 10 else ""
+
+
+def demo_name_match_enabled() -> bool:
+    return os.environ.get("DEMO_NAME_MATCH_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def clean_spoken_business_name(raw: str) -> str | None:
+    """Turn what a caller said into a shop name, or None if it doesn't
+    sound like one. Speech-to-text gives things like "It's Peachtree
+    Comfort Air." or "um I don't know"; only the first becomes a name."""
+    text = _clean_text(raw or "", 120).strip().strip(" .,!?;:\"'")
+    text = _SPOKEN_NAME_FILLER.sub("", text).strip()
+    text = _SPOKEN_NAME_LEAD.sub("", text).strip().strip(" .,!?;:\"'")
+    if not text or not re.search(r"[A-Za-z]", text):
+        return None
+    if text.lower() in _SPOKEN_NAME_SKIPS:
+        return None
+    if len(text) < 2 or len(text) > 60 or len(text.split()) > 8:
+        return None
+    if text.islower():
+        text = " ".join(w[:1].upper() + w[1:].lower() for w in text.split())
+    return text
+
+
+def _known_shop_for_phone(caller: str) -> dict | None:
+    """Find the caller's number in the scored lead list, then in the outreach
+    lead list. Phones are stored in different formats ("(404) 555-0100" vs
+    "+14045550100"), so compare on the last 10 digits."""
+    last10 = _phone_last10(caller)
+    if not last10:
+        return None
+    queries = (
+        ("scored_leads", "SELECT business FROM scored_leads WHERE phone_last10(phone) = ? "
+                         "AND COALESCE(business, '') != '' ORDER BY id DESC LIMIT 1"),
+        ("outreach_leads", "SELECT business FROM outreach_leads WHERE phone_last10(phone) = ? "
+                           "AND COALESCE(business, '') != '' ORDER BY id DESC LIMIT 1"),
+    )
+    with closing(get_db()) as conn:
+        conn.create_function("phone_last10", 1, _phone_last10, deterministic=True)
+        for source, sql in queries:
+            try:
+                row = conn.execute(sql, (last10,)).fetchone()
+            except sqlite3.OperationalError:
+                continue  # table not created yet on this database
+            if row:
+                return {"business": row["business"], "trade": DEMO_LEAD_TRADE, "source": source}
+    return None
+
+
+def lookup_demo_identity(caller: str) -> dict | None:
+    """Which shop the demo line should play as for this caller, or None for
+    the sample name. A registered/preloaded or spoken name always wins;
+    the lead-list match only runs with DEMO_NAME_MATCH_ENABLED on."""
+    if not caller:
+        return None
+    override = get_demo_override(caller)
+    if override:
+        return override
+    if demo_name_match_enabled():
+        return _known_shop_for_phone(caller)
+    return None
+
+
 def resolve_client(to_number: str, caller: str = "") -> dict:
     row = get_client_row(to_number) if to_number else None
     if row:
@@ -668,7 +770,7 @@ def resolve_client(to_number: str, caller: str = "") -> dict:
     # business. forward_to/emergency_phone/twilio_number stay Krish's own —
     # a missed demo call should still alert Krish, never the prospect.
     if caller:
-        override = get_demo_override(caller)
+        override = lookup_demo_identity(caller)
         if override:
             demo_client = dict(DEFAULT_CLIENT)
             demo_client["business_name"] = override["business"] or demo_client["business_name"]
@@ -1047,7 +1149,7 @@ def _request_key_seen(request_key: str) -> bool:
 
 
 def demo_wrapup_text(caller: str) -> str:
-    override = get_demo_override(caller)
+    override = lookup_demo_identity(caller)
     whose = f"{override['business']}'s customers" if override else "your customers"
     return (
         f"(That was the demo: it's exactly what {whose} would get when you miss a call. "
@@ -1071,7 +1173,7 @@ def maybe_demo_wrapup(caller: str, captured: bool) -> str | None:
 
 
 def start_sales_from_demo(caller: str) -> str:
-    override = get_demo_override(caller) or {}
+    override = lookup_demo_identity(caller) or {}
     business, trade = override.get("business", ""), override.get("trade", "")
     mark_sales_thread(caller, business, trade, "", DEMO_LINE_SOURCE)
     thread = get_sales_thread(caller) or {"business": business, "trade": trade, "page": DEMO_LINE_SOURCE}
@@ -1929,6 +2031,32 @@ def voice():
     client = resolve_client(to_number, caller)
     log_event("incoming_call", caller=caller, business=client["business_name"])
 
+    is_demo_line = not (to_number and get_client_row(to_number))
+    if is_demo_line and demo_name_match_enabled() and not lookup_demo_identity(caller):
+        # Layer 2: we don't know this caller's shop, so ask for its name
+        # before the greeting. Saying nothing (or pressing a key) falls back
+        # to the sample name in /voice/demo-name.
+        log_event("demo_ask_name", caller=caller)
+        vr = VoiceResponse()
+        gather = Gather(
+            input="speech dtmf",
+            num_digits=1,
+            timeout=5,
+            speech_timeout="auto",
+            hints="Heating, Air, Cooling, HVAC, Mechanical, Comfort, Services, Plumbing, LLC",
+            action=f"{PUBLIC_BASE_URL}/voice/demo-name",
+            method="POST",
+            action_on_empty_result=True,
+        )
+        gather.say(DEMO_ASK_NAME_PROMPT)
+        vr.append(gather)
+        vr.redirect(f"{PUBLIC_BASE_URL}/voice/demo-name")
+        return Response(str(vr), mimetype="text/xml")
+
+    return Response(str(_opt_in_gather_response(client)), mimetype="text/xml")
+
+
+def _opt_in_gather_response(client: dict, lead_in: str = "") -> VoiceResponse:
     # Explicit opt-in: caller must press 1 before we'll text them later if
     # the call goes unanswered. This is required for A2P 10DLC compliance —
     # "by continuing the call" is not an explicit consent action on its own.
@@ -1940,10 +2068,38 @@ def voice():
         method="POST",
         action_on_empty_result=True,
     )
-    gather.say(build_opt_in_prompt(client))
+    gather.say(lead_in + build_opt_in_prompt(client))
     vr.append(gather)
     # Safety net in case Gather's action callback itself never fires.
     vr.redirect(f"{PUBLIC_BASE_URL}/voice/opt-in")
+    return vr
+
+
+@app.route("/voice/demo-name", methods=["POST"])
+@validate_twilio_request
+def voice_demo_name():
+    """The caller's answer to "say your business name". A usable name is
+    saved for their number (so the text and the AI chat use it too) and
+    the greeting plays as that shop; anything else plays the sample name.
+    A key press only skips the question: it never counts as the opt-in,
+    because the opt-in wording hasn't been read to them yet."""
+    caller = request.form.get("From", "unknown")
+    to_number = request.form.get("To", "")
+    digits = request.values.get("Digits", "")
+    heard = request.values.get("SpeechResult", "")
+
+    name = None if digits else clean_spoken_business_name(heard)
+    caller_e164 = _normalize_us_phone(caller)
+    is_demo_line = not (to_number and get_client_row(to_number))
+    if name and caller_e164 and is_demo_line:
+        mark_demo_override(caller_e164, name, DEMO_LEAD_TRADE)
+        log_event("demo_name_spoken", caller=caller, business=name)
+    else:
+        name = None
+        log_event("demo_name_fallback", caller=caller, heard=heard[:80], digits=digits)
+
+    client = resolve_client(to_number, caller)
+    vr = _opt_in_gather_response(client, DEMO_NAME_HEARD_LEAD_IN if name else "")
     return Response(str(vr), mimetype="text/xml")
 
 
@@ -1959,7 +2115,7 @@ def voice_opt_in():
     log_event("sms_opt_in", caller=caller, consented=consented, digits_received=digits)
 
     vr = VoiceResponse()
-    if not (to_number and get_client_row(to_number)) and get_demo_override(caller):
+    if not (to_number and get_client_row(to_number)) and lookup_demo_identity(caller):
         # A preloaded/registered prospect trying the demo line. Ringing
         # Krish's cell first just makes them wait (and if he picks up by
         # habit, the demo never happens), so text right away.

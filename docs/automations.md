@@ -119,6 +119,27 @@ try that Twilio's call log confirms reached `DEMO_LINE_NUMBER` +
 `VA_PAY_SUMMARY_ENABLED=1` texts you the summary Monday at 9 AM.
 Nothing is paid automatically.
 
+## 9. Demo line answers as the caller's shop
+
+With `DEMO_NAME_MATCH_ENABLED=1`, a call to the shared demo line (any number
+with no client row) plays as the caller's own business, in three layers:
+
+1. **Caller ID match.** A registered or preloaded demo caller wins first. Then
+   the caller's number is matched on its last 10 digits against the scored
+   lead list, then the outreach lead list. A match greets them by that shop's
+   name and texts right away after they press 1 (no ringing your cell).
+2. **Ask.** No match: "Thanks for calling the ColdFront Studio demo. To hear it
+   as your own shop, say your business name now." A usable name is saved for
+   that caller, so the greeting, the missed-call text and the AI text chat all
+   use it.
+3. **Fallback.** Silence, a key press, or an unclear answer ("I don't know")
+   plays the sample name in `BUSINESS_NAME`. A key press at the name question
+   is never taken as the opt-in, because the opt-in wording hasn't been read yet.
+
+`DEMO_LEAD_TRADE` (default "HVAC repair and installation") is the trade used
+for matched and spoken names. With the flag off, the demo line behaves exactly
+as before.
+
 ## Tests
 
 ```

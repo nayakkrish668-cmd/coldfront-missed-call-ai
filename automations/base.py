@@ -29,6 +29,7 @@ FLAGS = {
     "WATCHDOG_ENABLED": "Texts you when a client's forwarded calls drop to zero for 3 days.",
     "REFERRAL_TEXT_ENABLED": "Texts each client a $100-off referral link after their first saved job, and texts you when a referral pays.",
     "VA_PAY_SUMMARY_ENABLED": "Texts you the VA's weekly pay summary every Monday morning.",
+    "DEMO_NAME_MATCH_ENABLED": "Demo line answers as the caller's own shop: matches caller ID to the scored lead list, otherwise asks for the business name, and uses the sample name if they skip.",
 }
 
 

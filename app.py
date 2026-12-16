@@ -49,6 +49,7 @@ import stripe
 
 import automations
 import demo_sms
+import sms_queue
 
 app = Flask(__name__)
 
@@ -171,7 +172,7 @@ def get_db() -> sqlite3.Connection:
 
 def init_db():
     with closing(get_db()) as conn:
-        demo_sms.init_db(conn)
+        sms_queue.init_db(conn)
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS sms_consent (
@@ -948,6 +949,8 @@ def log_event(kind: str, **fields):
 
 
 def send_sms(to: str, body: str, from_number: str):
+    if sms_queue.control(sys.modules[__name__], from_number, to) is False:
+        raise TwilioException("SMS suppressed")
     if not twilio_client:
         print(f"[DRY RUN] Would text {to} from {from_number}: {body}")
         return
@@ -1586,7 +1589,7 @@ def send_intake_form_link(phone: str):
             f"(sign in with the email you used at checkout): {ONBOARDING_FORM_URL}",
             TWILIO_NUMBER,
         )
-        append_message(phone, "assistant", "[intake form link sent]")
+        append_message("onboarding:" + phone, "assistant", "[intake form link sent]")
     except TwilioException as exc:
         log_event("intake_form_link_failed", phone=phone, error=str(exc))
 
@@ -1679,7 +1682,7 @@ def complete_onboarding(phone: str, thread: dict, info: dict):
                 "from right now, not from when you paid.",
                 TWILIO_NUMBER,
             )
-            append_message(phone, "assistant", "[auto-provisioning confirmation sent]")
+            append_message("onboarding:" + phone, "assistant", "[auto-provisioning confirmation sent]")
             automations.on_client_provisioned(phone, new_number, business_phone, business)
             send_intake_form_link(phone)
             if plan in (PLAN_GROWTH, PLAN_FULL):
@@ -1711,8 +1714,8 @@ def _defer_complete_onboarding(phone: str, thread: dict, info: dict, delay: floa
 
 
 def ai_onboarding_reply(phone: str, incoming_text: str, thread: dict) -> str:
-    append_message(phone, "user", incoming_text)
-    history = get_history(phone)
+    append_message("onboarding:" + phone, "user", incoming_text)
+    history = get_history("onboarding:" + phone)
     while history and history[0]["role"] != "user":
         history.pop(0)  # the API needs the first turn to be the user's
     history = history[-30:]
@@ -1748,7 +1751,7 @@ def ai_onboarding_reply(phone: str, incoming_text: str, thread: dict) -> str:
     else:
         reply_text = "Thanks for your payment! Krish will text you shortly to finish setup."
 
-    append_message(phone, "assistant", reply_text)
+    append_message("onboarding:" + phone, "assistant", reply_text)
     return reply_text
 
 
@@ -2048,7 +2051,14 @@ def voice_opt_in():
     client = resolve_client(to_number, caller)
     digits = request.form.get("Digits", "")
     consented = digits.strip() == "1"
-    set_consent(caller, consented)
+    core = sys.modules[__name__]
+    # Voice permission cannot clear a previous SMS STOP.
+    if sms_queue.control(core, to_number, caller) is False:
+        consented = False
+    elif consented:
+        sms_queue.permission(core, to_number, caller, True, "voice-press-1", request.values.get("CallSid", ""))
+    if consented and request.values.get("CallSid"):
+        claim_request_once(f"press1:{to_number}:{caller}:{request.values['CallSid']}")
     log_event("sms_opt_in", caller=caller, consented=consented, digits_received=digits)
 
     vr = VoiceResponse()
@@ -2110,15 +2120,15 @@ def voice_opt_in():
 # If it wasn't answered, text the caller immediately.
 # ---------------------------------------------------------------------
 def send_missed_call_text(caller: str, client: dict):
-    body = (
-        f"Hey! Sorry we missed your call at {client['business_name']}. "
-        f"What can we help with? (Reply here and we'll get right back to you. Reply STOP to opt out.)"
-    )
-    # The shared demo line texts under ColdFront Studio's own A2P campaign,
-    # so say whose demo it is (carriers expect the registered brand named).
-    if not get_client_row(client.get("twilio_number", "")):
-        demo_sms.begin(sys.modules[__name__], caller)
-        body = "[ColdFront Studio demo] " + body
+    line = client["twilio_number"]
+    if not get_client_row(line) and line != TWILIO_NUMBER:
+        return
+    demo = not get_client_row(line)
+    sms_queue.session(sys.modules[__name__], line, caller, reset=True)
+    prefix = "[ColdFront Studio demo] " if demo else ""
+    instruction = "Use fictional details. " if demo else ""
+    body = (f"{prefix}Sorry we missed your call at {client['business_name']}. "
+            f"Automated assistant here. {instruction}What can we help with? Reply STOP to opt out.")
     try:
         send_sms(caller, body, client["twilio_number"])
         log_event("missed_call_text_sent", caller=caller)
@@ -2193,7 +2203,8 @@ def voice_status():
         # Without this check, a retry would text the caller a second time.
         if call_sid and not claim_request_once(f"voice_status:{call_sid}"):
             log_event("voice_status_duplicate_retry_skipped", caller=caller, call_sid=call_sid)
-        elif has_consent(caller):
+        elif (call_sid and _request_key_seen(f"press1:{to_number}:{caller}:{call_sid}")
+              and sms_queue.control(sys.modules[__name__], to_number, caller)):
             send_missed_call_text(caller, client)
         else:
             log_event("missed_call_no_consent_skipped", caller=caller)
@@ -2229,16 +2240,36 @@ def sms():
     # is a command ("done 4045551234 John"), not a customer conversation.
     # Checked first: an owner also has an onboarding thread from signup.
     owner_client = get_client_row(to_number) if to_number else None
+    core = sys.modules[__name__]
+    def respond(messages):
+        result = MessagingResponse()
+        for message in messages:
+            if message:
+                result.message(message)
+        return Response(str(result), mimetype="text/xml")
+
+    if not to_number or not caller or caller == "unknown" or (not owner_client and to_number != TWILIO_NUMBER):
+        log_event("unknown_sms_route")
+        return respond([])
+    client = resolve_client(to_number, caller)
+    intercepted = sms_queue.intercept(core, client, caller, body, request.form.get("OptOutType", ""), message_sid)
+    if intercepted is not None:
+        return respond([intercepted])
+    if not body.strip():
+        return respond([])
     if owner_client and _same_phone(caller, owner_client["forward_to"]):
         resp = MessagingResponse()
         resp.message(handle_owner_command(owner_client, body))
         log_event("owner_command", client=to_number, command=body[:40])
         return Response(str(resp), mimetype="text/xml")
 
-    # A reply from someone who just PAID continues onboarding, not sales —
-    # checked before the sales-thread check below, since a lead who converts
-    # still has an open sales_threads row and we want the newer, more
-    # relevant conversation (collecting setup info) to win.
+    # Resolve shop traffic before looking up any account associated with this caller.
+    if owner_client:
+        direct = handle_customer_reply(owner_client, caller, body, body.strip().upper())
+        if direct:
+            return respond([direct])
+        return respond(demo_sms.handle(core, client, caller, body))
+
     onboarding_thread = get_onboarding_thread(caller)
     if onboarding_thread and subscription_is_inactive(onboarding_thread.get("subscription_id", "")):
         # Old/canceled checkout (e.g. a test purchase): stop treating this
@@ -2248,22 +2279,11 @@ def sms():
         close_onboarding_thread(phone=caller)
         onboarding_thread = None
     if onboarding_thread:
-        normalized = body.strip().upper()
         resp = MessagingResponse()
-        if normalized in STOP_KEYWORDS:
-            set_consent(caller, False)
-            log_event("onboarding_sms_opt_out", caller=caller)
-            resp.message("You've been unsubscribed from ColdFront Studio texts. Reply START to resubscribe.")
-            return Response(str(resp), mimetype="text/xml")
-        if normalized in START_KEYWORDS:
-            set_consent(caller, True)
-            log_event("onboarding_sms_opt_in_via_text", caller=caller)
-            resp.message("You're resubscribed to ColdFront Studio texts. Reply STOP at any time to opt out.")
-            return Response(str(resp), mimetype="text/xml")
         auto_reply = automations.handle_onboarding_text(caller, body)
         if auto_reply:
-            append_message(caller, "user", body)
-            append_message(caller, "assistant", auto_reply)
+            append_message("onboarding:" + caller, "user", body)
+            append_message("onboarding:" + caller, "assistant", auto_reply)
             resp.message(auto_reply)
             return Response(str(resp), mimetype="text/xml")
         try:
@@ -2280,91 +2300,19 @@ def sms():
     # business happens to own TWILIO_NUMBER — this must be checked before the
     # normal per-client resolution below, or the reply would get answered in
     # character as whatever HVAC demo business TWILIO_NUMBER defaults to.
-    sales_thread = get_sales_thread(caller)
-    core = sys.modules[__name__]
-    is_demo_line = owner_client is None and to_number == TWILIO_NUMBER
-    legacy_demo = sales_thread and sales_thread.get("page") == DEMO_LINE_SOURCE
-    session = demo_sms.current(core, caller) if is_demo_line else None
-    if sales_thread and not legacy_demo and session is None:
-        normalized = body.strip().upper()
-        resp = MessagingResponse()
-        if normalized in STOP_KEYWORDS:
-            set_consent(caller, False)
-            log_event("sales_sms_opt_out", caller=caller)
-            resp.message("You've been unsubscribed from ColdFront Studio texts. Reply START to resubscribe.")
-            return Response(str(resp), mimetype="text/xml")
-        if normalized in START_KEYWORDS:
-            set_consent(caller, True)
-            log_event("sales_sms_opt_in_via_text", caller=caller)
-            resp.message("You're resubscribed to ColdFront Studio texts. Reply STOP at any time to opt out.")
-            return Response(str(resp), mimetype="text/xml")
-        reply_text = ai_sales_reply(caller, body, sales_thread)
-        log_event("sales_ai_reply_sent", caller=caller, reply=reply_text)
-        resp.message(reply_text)
-        return Response(str(resp), mimetype="text/xml")
+    if not sms_queue.control(core, to_number, caller):
+        return respond([])
+    previous = bool(get_sales_thread(caller)) or _request_key_seen(f"demo_wrapup:{caller}")
+    return respond(demo_sms.handle(core, client, caller, body, demo=True, legacy=previous))
 
-    client = resolve_client(to_number, caller)
-    log_event("incoming_sms", caller=caller, body=body, business=client["business_name"])
 
-    # SMS opt-out/help keywords (TCPA / A2P 10DLC compliance). Twilio-level
-    # Advanced Opt-Out may already intercept some of these before they ever
-    # reach this webhook, but handling them here too keeps OUR OWN consent
-    # record (sms_consent — what the missed-call text-back checks) in sync
-    # regardless, and means HELP/START always work even if that Twilio
-    # feature isn't enabled on this number. These short-circuit before the
-    # AI entirely — no LLM call, no lead capture, just the required reply.
-    normalized = body.strip().upper()
-    resp = MessagingResponse()
-
-    if normalized in STOP_KEYWORDS:
-        set_consent(caller, False)
-        log_event("sms_opt_out", caller=caller, business=client["business_name"])
-        resp.message(
-            f"You've been unsubscribed from {client['business_name']} text messages "
-            "and won't receive any more. Reply START to resubscribe."
-        )
-        return Response(str(resp), mimetype="text/xml")
-
-    if normalized in START_KEYWORDS and not (
-        normalized == "YES" and session and session["phase"] == "offer" and has_consent(caller)
-    ):
-        set_consent(caller, True)
-        log_event("sms_opt_in_via_text", caller=caller, business=client["business_name"])
-        resp.message(
-            f"You're resubscribed to {client['business_name']} text messages. "
-            "Reply STOP at any time to opt out."
-        )
-        return Response(str(resp), mimetype="text/xml")
-
-    if normalized in HELP_KEYWORDS:
-        resp.message(
-            f"{client['business_name']}: text us here for help with your service "
-            f"request, or call {_format_phone_for_display(client['twilio_number'])}. "
-            "Reply STOP to opt out. Msg & data rates may apply."
-        )
-        return Response(str(resp), mimetype="text/xml")
-
-    if is_demo_line:
-        if not has_consent(caller):
-            return Response(str(resp), mimetype="text/xml")
-        if session is None:
-            previous = legacy_demo or _request_key_seen(f"demo_wrapup:{caller}")
-            demo_sms.begin(core, caller, "summary" if previous else "intake")
-            session = demo_sms.current(core, caller)
-        for text in demo_sms.handle(core, caller, body, client["business_name"], session):
-            resp.message(text)
-        return Response(str(resp), mimetype="text/xml")
-
-    if owner_client:
-        direct = handle_customer_reply(owner_client, caller, body, normalized)
-        if direct:
-            resp.message(direct)
-            return Response(str(resp), mimetype="text/xml")
-
-    reply_text = ai_reply(caller, body, client)
-    log_event("ai_reply_sent", caller=caller, reply=reply_text)
-    resp.message(reply_text)
-    return Response(str(resp), mimetype="text/xml")
+@app.post("/sms/status/<attempt>")
+@validate_twilio_request
+def intake_status(attempt):
+    sid = request.form.get("MessageSid")
+    if sid:
+        sms_queue.status(sys.modules[__name__], attempt, sid, request.form.get("MessageStatus"))
+    return "", 204
 
 
 # ---------------------------------------------------------------------
@@ -2399,6 +2347,29 @@ def require_admin_auth(f):
         return f(*args, **kwargs)
 
     return decorated
+
+
+@app.route("/admin/intake", methods=["GET", "POST"])
+@require_admin_auth
+def admin_intake():
+    """Staff-only task list. Mutations require JSON and a matching revision."""
+    if request.method == "POST":
+        data = request.get_json()
+        if not isinstance(data, dict) or not isinstance(data.get("id"), str) or type(data.get("revision")) is not int:
+            abort(400)
+        key = (data["id"], data["revision"])
+        if data.get("action") == "retry":
+            ok = sms_queue.deliver(sys.modules[__name__], *key)
+        elif data.get("action") == "ack":
+            with closing(get_db()) as db, db:
+                ok = db.execute("UPDATE intake_tasks SET acknowledged=? WHERE id=? AND revision=?",
+                                (time.time(), *key)).rowcount
+        else:
+            abort(400)
+        return {"ok": bool(ok)}, 200 if ok else 409
+    with closing(get_db()) as db:
+        rows = db.execute("SELECT * FROM intake_tasks WHERE acknowledged IS NULL ORDER BY changed DESC")
+        return {"tasks": [dict(row) for row in rows]}, 200, {"Cache-Control": "no-store"}
 
 
 @app.route("/admin/clients", methods=["GET", "POST"])
@@ -2640,20 +2611,11 @@ def notify_request():
             except TwilioException as exc:
                 log_event("mockup_request_notify_failed", business=business, error=str(exc))
 
-            # Have the AI itself text the LEAD back immediately too, as a
-            # sales assistant — rather than leaving the lead waiting on
-            # Krish to see the alert above and respond personally. Best-
-            # effort: a bad phone number or a hiccup here must never affect
-            # the owner alert that already succeeded above.
+            # A web request by itself does not grant permission for an SMS campaign.
+            # Keep the internal alert above. Review the permitted follow-up channel.
             if lead_e164:
-                try:
-                    opening_text = kickoff_sales_outreach(lead_e164, business, trade, preferred_design, page)
-                    send_sms(lead_e164, opening_text, TWILIO_NUMBER)
-                    log_event("sales_outreach_sent", business=business, phone=lead_e164)
-                except TwilioException as exc:
-                    log_event("sales_outreach_failed", business=business, phone=lead_e164, error=str(exc))
-            else:
-                log_event("sales_outreach_skipped_bad_phone", business=business, phone=phone)
+                mark_sales_thread(lead_e164, business, trade, preferred_design, page)
+                log_event("sales_outreach_held_for_permission")
         else:
             log_event("mockup_request_skipped", business=business, phone=phone)
 
@@ -3309,12 +3271,14 @@ def find_place_id(client: dict) -> str | None:
 
 
 def owner_review_request(client: dict, phone: str, name: str) -> str:
+    if not sms_queue.promotion_enabled(sys.modules[__name__], client["twilio_number"], phone, "review"):
+        return "No verified review SMS permission. Follow-up held."
     number, display = client["twilio_number"], _format_phone_for_display(phone)
     link = (client.get("review_link") or "").strip() or review_link_from_place(client.get("place_id"))
     if not link:
         return ("Set your Google review link first: text 'reviewlink https://g.page/r/...' "
                 "(Google Business Profile > Ask for reviews > copy link).")
-    if is_opted_out(phone):
+    if sms_queue.control(sys.modules[__name__], number, phone) is False:
         return f"{display} opted out of texts, so I can't message them."
     prev = last_event(number, phone, "review_request_sent")
     if prev and _parse_iso(prev["created_at"]) > _utcnow() - datetime.timedelta(days=REVIEW_REQUEST_REPEAT_DAYS):
@@ -3336,8 +3300,10 @@ def owner_review_request(client: dict, phone: str, name: str) -> str:
 
 
 def owner_quote(client: dict, phone: str, desc: str) -> str:
+    if not sms_queue.promotion_enabled(sys.modules[__name__], client["twilio_number"], phone, "quote"):
+        return "No verified promotional SMS permission. Follow-up held."
     number, display = client["twilio_number"], _format_phone_for_display(phone)
-    if is_opted_out(phone):
+    if sms_queue.control(sys.modules[__name__], number, phone) is False:
         return f"{display} opted out of texts, so I can't message them."
     cancel_scheduled(number, phone, "quote_followup")
     what = desc or "your project"
@@ -3402,7 +3368,7 @@ def parse_appointment(text: str, tz: ZoneInfo) -> tuple[datetime.datetime | None
 
 def owner_appointment(client: dict, phone: str, rest: str) -> str:
     number, display = client["twilio_number"], _format_phone_for_display(phone)
-    if is_opted_out(phone):
+    if sms_queue.control(sys.modules[__name__], number, phone) is False:
         return f"{display} opted out of texts, so I can't message them."
     tz = client_tz(client)
     when, name = parse_appointment(rest, tz)
@@ -3439,14 +3405,13 @@ def owner_appointment(client: dict, phone: str, rest: str) -> str:
 
 def owner_on_my_way(client: dict, phone: str, rest: str) -> str:
     number, display = client["twilio_number"], _format_phone_for_display(phone)
-    if is_opted_out(phone):
+    if sms_queue.control(sys.modules[__name__], number, phone) is False:
         return f"{display} opted out of texts, so I can't message them."
     m = re.search(r"\d{1,3}", rest or "")
     eta = f" and should be there in about {int(m.group(0))} minutes" if m else ""
     body = f"Hi, it's {client['business_name']}. We're on our way{eta}. See you soon! (Reply STOP to opt out)"
     try:
         send_sms(phone, body, number)
-        append_message(phone, "assistant", body)
         record_event(number, "omw_sent", phone, m.group(0) if m else "")
         return f"👍 Told {display} you're on the way."
     except TwilioException as exc:
@@ -3467,8 +3432,6 @@ def handle_customer_reply(client: dict, caller: str, body: str, normalized: str)
         _owner_ping(client, f"✅ {_format_phone_for_display(caller)} confirmed their appointment "
                             f"({_fmt_when(appt.astimezone(client_tz(client)))}).")
         reply = "Thanks, you're confirmed! See you then."
-        append_message(caller, "user", body)
-        append_message(caller, "assistant", reply)
         return reply
     if pending_count(number, caller, "quote_followup"):
         cancel_scheduled(number, caller, "quote_followup")
@@ -3634,8 +3597,12 @@ def run_due_messages(now: datetime.datetime | None = None) -> int:
         client = get_client_row(msg["client_number"])
         if not client:
             status = "canceled"
-        elif is_opted_out(msg["to_phone"]):
+        elif sms_queue.control(sys.modules[__name__], msg["client_number"], msg["to_phone"]) is False:
             status = "skipped_opt_out"
+        elif not msg["kind"].startswith("appt_") and not sms_queue.promotion_enabled(
+                sys.modules[__name__], msg["client_number"], msg["to_phone"],
+                "review" if msg["kind"] == "review_request" else "quote"):
+            status = "held_permission_review"
         else:
             local = now.astimezone(client_tz(client))
             if not _in_send_window(local):
@@ -3650,7 +3617,6 @@ def run_due_messages(now: datetime.datetime | None = None) -> int:
             else:
                 try:
                     send_sms(msg["to_phone"], msg["body"], client["twilio_number"])
-                    append_message(msg["to_phone"], "assistant", msg["body"])
                     kind = "review_request" if msg["kind"] == "review_request" else msg["kind"]
                     record_event(client["twilio_number"], f"{kind}_sent", msg["to_phone"])
                     sent += 1

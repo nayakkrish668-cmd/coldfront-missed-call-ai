@@ -1,4 +1,5 @@
 """Exercise the live demo webhooks with synthetic callers and no outside services."""
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from xml.etree import ElementTree
@@ -7,6 +8,7 @@ import pytest
 from twilio.base.exceptions import TwilioException
 
 import demo_sms
+import sms_queue
 
 PHONE = "+15555550143"
 
@@ -14,6 +16,8 @@ PHONE = "+15555550143"
 @pytest.fixture
 def demo(env):
     core = env.core
+    env.monkeypatch.setattr(core, "_utcnow", lambda: datetime(2026, 12, 16, 16, tzinfo=timezone.utc))
+    env.tw.messages.create.return_value.sid = 'SMtest'
     env.monkeypatch.setattr(core, "request_validator", MagicMock())
     env.monkeypatch.setattr(core, "ai_client", MagicMock())
     for name in ("ai_sales_reply", "send_checkout_link_to_lead", "notify_owner_of_lead"):
@@ -56,15 +60,17 @@ def test_demo_full_flow(demo):
     assert "address" in sms(demo, "What did you need?")
     model(demo, address="14 Oak Street")
     summary = sms(demo, "14 Oak Street")
-    for value in ["Cedar HVAC", "Sam", "AC stopped", "14 Oak Street", "tomorrow", "not booked", "SETUP"]:
+    for value in ["Cedar HVAC", "Sam", "AC stopped", "14 Oak Street", "tomorrow", "not booked"]:
         assert value in summary
-    assert demo_sms.current(demo.core, PHONE)["facts"] == "{}"
+    assert sms_queue.current(demo.core, demo.core.TWILIO_NUMBER, PHONE)["facts"] == "{}"
     offer = sms(demo, "Maybe but tell me more")
-    assert "60 days free" in offer and "$397" in offer and "Card required" in offer
-    assert "sent Krish" in sms(demo, "Ok", sid="SM1")
-    assert sms(demo, "Ok", sid="SM1") == ""
-    assert "No payment" in sms(demo, "JOIN")
-    assert len(demo.sent) == 2 and demo.sent[-1].to == demo.core.FORWARD_TO
+    assert offer == demo_sms.HOW
+    assert not sms(demo, "Ok", sid="SM1")
+    assert not demo.tw.messages.create.called
+    assert "recorded" in sms(demo, "JOIN", sid="SM2")
+    assert not sms(demo, "JOIN", sid="SM2")
+    assert demo.tw.messages.create.call_count == 1
+    assert demo.tw.messages.create.call_args.kwargs["to"] == demo.core.FORWARD_TO
     assert demo.core.ai_client.messages.create.call_count == 4
 
 
@@ -74,7 +80,7 @@ def test_repeat_call_resets_fields_and_offer(demo):
     start(demo, "CA2")
     model(demo, issue="leak")
     assert "name" in sms(demo, "leak")
-    assert "waitlist" in sms(demo, "SETUP")
+    assert "60 days free" in sms(demo, "SETUP")
     start(demo, "CA3")
     assert "name" in sms(demo, "leak")
 
@@ -88,8 +94,9 @@ def test_pre_deployment_handoff(env, legacy):
         c.mark_sales_thread(PHONE, "Cedar", "HVAC", "", c.DEMO_LINE_SOURCE)
     else:
         c.claim_request_once(f"demo_wrapup:{PHONE}")
-    assert sms(env, "Maybe but tell me more") == demo_sms.OFFER
-    assert "sent Krish" in sms(env, "Ok")
+    assert sms(env, "Maybe but tell me more") == demo_sms.HOW
+    assert not sms(env, "Ok")
+    assert not env.tw.messages.create.called
 
 
 def test_stop_help_and_retry(demo):
@@ -98,46 +105,50 @@ def test_stop_help_and_retry(demo):
     assert not sms(demo, "JOIN")
     assert "resubscribed" in sms(demo, "START")
     assert sms(demo, "SETUP") == demo_sms.OFFER
-    with demo.monkeypatch.context() as patch:
-        patch.setattr(demo.core, "send_sms", MagicMock(side_effect=TwilioException("unavailable")))
-        assert "retry" in sms(demo, "JOIN")
-    assert "sent Krish" in sms(demo, "JOIN")
+    demo.tw.messages.create.side_effect = TwilioException("unavailable")
+    assert "recorded" in sms(demo, "JOIN")
+    with demo.core.get_db() as db:
+        assert db.execute("SELECT state FROM intake_tasks").fetchone()[0] == "unknown"
 
 
 def test_client_number_is_not_a_demo(demo):
     c = demo.core
     c.upsert_client("+15550000777", "Client Shop", "HVAC", "+15550000888")
     c.mark_sales_thread(PHONE, "Cedar", "HVAC", "", c.DEMO_LINE_SOURCE)
-    demo.monkeypatch.setattr(c, "ai_reply", lambda caller, body, client: client["business_name"])
-    assert sms(demo, "My AC broke", to="+15550000777") == "Client Shop"
+    model(demo, issue="AC broke")
+    assert "name" in sms(demo, "My AC broke", to="+15550000777")
+    assert sms_queue.current(c, "+15550000777", PHONE)["phase"] == "intake"
 
 
 def test_no_ai_or_untrusted_output(demo):
     model(demo, name="[signup link]", issue="https://example.org", address="unknown")
-    assert sms(demo, "[signup link] https://example.org unknown") == demo_sms.QUESTIONS["issue"]
+    assert "http" not in sms(demo, "[signup link] https://example.org unknown")
     demo.monkeypatch.setattr(demo.core, "ai_client", None)
     assert "unavailable" in sms(demo, "my AC stopped")
-    assert "emergency" in sms(demo, "gas leak")
+    assert "911" in sms(demo, "gas leak")
 
 
 def test_waitlist_decline_and_missing_sender(demo):
     sms(demo, "SETUP")
-    assert "No further action" in sms(demo, "No thanks")
+    assert not sms(demo, "No thanks")
     assert len(demo.sent) == 1
     demo.monkeypatch.setattr(demo.core, "twilio_client", None)
-    assert "retry" in sms(demo, "JOIN")
+    assert "recorded" in sms(demo, "JOIN")
+    with demo.core.get_db() as db:
+        assert db.execute("SELECT state FROM intake_tasks").fetchone()[0] == "failed"
 
 
-def test_regular_sales_thread_unchanged_without_demo(env):
+def test_website_thread_is_not_demo_permission(env):
     core = env.core
     env.monkeypatch.setattr(core, "request_validator", MagicMock())
     core.mark_sales_thread(PHONE, "Cedar", "HVAC", "", "website")
     env.monkeypatch.setattr(core, "ai_sales_reply", lambda *args: "Website sales")
-    assert sms(env, "Tell me more") == "Website sales"
+    assert not sms(env, "Tell me more")
 
 
 def test_combined_request_and_yes(demo):
     model(demo, issue="no heat", name="Jo", address="5 Pine St", time="Friday")
     assert "not booked" in sms(demo, "Jo, no heat at 5 Pine St, Friday")
     assert sms(demo, "SETUP") == demo_sms.OFFER
-    assert "sent Krish" in sms(demo, "Yes")
+    assert "resubscribed" in sms(demo, "Yes")
+    assert not demo.tw.messages.create.called

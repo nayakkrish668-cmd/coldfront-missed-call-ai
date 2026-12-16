@@ -48,6 +48,7 @@ from anthropic import Anthropic, APIError
 import stripe
 
 import automations
+import demo_sms
 
 app = Flask(__name__)
 
@@ -170,6 +171,7 @@ def get_db() -> sqlite3.Connection:
 
 def init_db():
     with closing(get_db()) as conn:
+        demo_sms.init_db(conn)
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS sms_consent (
@@ -1016,7 +1018,7 @@ def notify_owner_of_lead(caller: str, lead: dict, client: dict):
     mark_owner_notified(caller)
 
 
-def ai_reply(caller: str, incoming_text: str, client: dict, state: dict | None = None) -> str:
+def ai_reply(caller: str, incoming_text: str, client: dict) -> str:
     append_message(caller, "user", incoming_text)
     history = get_history(caller)
 
@@ -1035,8 +1037,6 @@ def ai_reply(caller: str, incoming_text: str, client: dict, state: dict | None =
                     reply_text += block.text
                 elif block.type == "tool_use" and block.name == "capture_lead":
                     notify_owner_of_lead(caller, block.input, client)
-                    if state is not None:
-                        state["captured"] = True
             reply_text = reply_text.strip() or (
                 "Thanks — I've got what I need and I'm passing it to the team now!"
             )
@@ -1128,16 +1128,8 @@ FLAG_FOR_FOLLOWUP_TOOL = {
 
 
 # ---------------------------------------------------------------------
-# Demo line -> sale. The demo text conversation is pure role-play (the AI
-# plays the prospect's own receptionist), so on its own it never pitches
-# anything. Once a prospect has seen enough of it, add ONE short note
-# saying "that was the demo, reply SETUP to get it on your line". A SETUP
-# reply hands them to the sales assistant above, which can text the real
-# checkout link.
-# ---------------------------------------------------------------------
+# Recognize legacy sales threads created by the demo before session isolation.
 DEMO_LINE_SOURCE = "demo-line"
-DEMO_WRAPUP_AFTER_USER_TURNS = 3
-DEMO_SETUP_KEYWORDS = {"SETUP", "SET UP", "SET IT UP", "SIGN UP", "SIGNUP", "SIGN ME UP"}
 
 
 def _request_key_seen(request_key: str) -> bool:
@@ -1148,66 +1140,11 @@ def _request_key_seen(request_key: str) -> bool:
         return row is not None
 
 
-def demo_wrapup_text(caller: str) -> str:
-    override = lookup_demo_identity(caller)
-    whose = f"{override['business']}'s customers" if override else "your customers"
-    return (
-        f"(That was the demo: it's exactly what {whose} would get when you miss a call. "
-        "Want it running on your real line? Reply SETUP and I'll send the details. "
-        "- ColdFront Studio)"
-    )
-
-
-def maybe_demo_wrapup(caller: str, captured: bool) -> str | None:
-    """The wrap-up text to add after this demo reply, or None. Sent once per
-    caller, after the AI captured a lead or a few back-and-forths in."""
-    user_turns = sum(1 for m in get_history(caller) if m["role"] == "user")
-    if not captured and user_turns < DEMO_WRAPUP_AFTER_USER_TURNS:
-        return None
-    if not claim_request_once(f"demo_wrapup:{caller}"):
-        return None
-    text = demo_wrapup_text(caller)
-    append_message(caller, "assistant", text)
-    log_event("demo_wrapup_sent", caller=caller, captured=captured)
-    return text
-
-
-def start_sales_from_demo(caller: str) -> str:
-    override = lookup_demo_identity(caller) or {}
-    business, trade = override.get("business", ""), override.get("trade", "")
-    mark_sales_thread(caller, business, trade, "", DEMO_LINE_SOURCE)
-    thread = get_sales_thread(caller) or {"business": business, "trade": trade, "page": DEMO_LINE_SOURCE}
-    try:
-        send_sms(
-            FORWARD_TO,
-            f"🔥 {business or 'A demo caller'} ({_format_phone_for_display(caller)}) tried the demo line "
-            "and replied SETUP. The AI is texting them the details now.",
-            TWILIO_NUMBER,
-        )
-    except TwilioException as exc:
-        log_event("demo_setup_owner_notify_failed", caller=caller, error=str(exc))
-    log_event("demo_setup_requested", caller=caller, business=business)
-    note = (
-        "[SYSTEM: The lead just replied SETUP after the demo — they want this on their real line. "
-        "Thank them, give the plan that fits in a sentence, and help them start the trial.]"
-    )
-    return ai_sales_reply(caller, note, thread)
-
-
 def build_sales_system_prompt(thread: dict) -> str:
     business = thread.get("business") or "their business"
     trade = thread.get("trade") or "a home-service"
     preferred_design = thread.get("preferred_design") or "one of the designs"
-    if thread.get("page") == DEMO_LINE_SOURCE:
-        intro = f"""You are the AI sales assistant for ColdFront Studio, texting a lead who runs \
-{business}, a {trade} business. They got a cold email from ColdFront, called the live demo line, and \
-just went through the demo text conversation (the earlier messages in this thread were the demo: the AI \
-was playing THEIR receptionist and they were playing a customer). After the demo they replied SETUP, \
-meaning they want it on their real line. They have NOT necessarily seen the pricing page, so briefly \
-give the price that fits when it's relevant, then help them start the trial — don't re-explain how the \
-text-back works, they just experienced it."""
-    else:
-        intro = f"""You are the AI sales assistant for ColdFront Studio, texting a lead who just \
+    intro = f"""You are the AI sales assistant for ColdFront Studio, texting a lead who just \
 submitted the "get a free mockup" request form on ColdFront's own marketing site. This lead runs \
 {business}, a {trade} business, and had already scrolled through the full pitch (including the \
 personalized demo and pricing) before requesting this, so they are warm — your job is to close them \
@@ -2180,6 +2117,7 @@ def send_missed_call_text(caller: str, client: dict):
     # The shared demo line texts under ColdFront Studio's own A2P campaign,
     # so say whose demo it is (carriers expect the registered brand named).
     if not get_client_row(client.get("twilio_number", "")):
+        demo_sms.begin(sys.modules[__name__], caller)
         body = "[ColdFront Studio demo] " + body
     try:
         send_sms(caller, body, client["twilio_number"])
@@ -2343,7 +2281,11 @@ def sms():
     # normal per-client resolution below, or the reply would get answered in
     # character as whatever HVAC demo business TWILIO_NUMBER defaults to.
     sales_thread = get_sales_thread(caller)
-    if sales_thread:
+    core = sys.modules[__name__]
+    is_demo_line = owner_client is None and to_number == TWILIO_NUMBER
+    legacy_demo = sales_thread and sales_thread.get("page") == DEMO_LINE_SOURCE
+    session = demo_sms.current(core, caller) if is_demo_line else None
+    if sales_thread and not legacy_demo and session is None:
         normalized = body.strip().upper()
         resp = MessagingResponse()
         if normalized in STOP_KEYWORDS:
@@ -2383,7 +2325,9 @@ def sms():
         )
         return Response(str(resp), mimetype="text/xml")
 
-    if normalized in START_KEYWORDS:
+    if normalized in START_KEYWORDS and not (
+        normalized == "YES" and session and session["phase"] == "offer" and has_consent(caller)
+    ):
         set_consent(caller, True)
         log_event("sms_opt_in_via_text", caller=caller, business=client["business_name"])
         resp.message(
@@ -2400,29 +2344,26 @@ def sms():
         )
         return Response(str(resp), mimetype="text/xml")
 
-    is_demo_line = not (to_number and get_client_row(to_number))
-
-    if is_demo_line and normalized in DEMO_SETUP_KEYWORDS and _request_key_seen(f"demo_wrapup:{caller}"):
-        reply_text = start_sales_from_demo(caller)
-        resp.message(reply_text)
+    if is_demo_line:
+        if not has_consent(caller):
+            return Response(str(resp), mimetype="text/xml")
+        if session is None:
+            previous = legacy_demo or _request_key_seen(f"demo_wrapup:{caller}")
+            demo_sms.begin(core, caller, "summary" if previous else "intake")
+            session = demo_sms.current(core, caller)
+        for text in demo_sms.handle(core, caller, body, client["business_name"], session):
+            resp.message(text)
         return Response(str(resp), mimetype="text/xml")
 
-    if not is_demo_line:
-        client_row = get_client_row(to_number)
-        direct = handle_customer_reply(client_row, caller, body, normalized) if client_row else None
+    if owner_client:
+        direct = handle_customer_reply(owner_client, caller, body, normalized)
         if direct:
             resp.message(direct)
             return Response(str(resp), mimetype="text/xml")
 
-    state: dict = {}
-    reply_text = ai_reply(caller, body, client, state)
+    reply_text = ai_reply(caller, body, client)
     log_event("ai_reply_sent", caller=caller, reply=reply_text)
-
     resp.message(reply_text)
-    if is_demo_line:
-        wrapup = maybe_demo_wrapup(caller, state.get("captured", False))
-        if wrapup:
-            resp.message(wrapup)
     return Response(str(resp), mimetype="text/xml")
 
 

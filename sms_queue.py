@@ -52,6 +52,11 @@ def permission(core, line, phone, allowed, source, event=""):
         db.execute("INSERT INTO sms_permissions VALUES (?,?,?,?,?,?)",
                    (line, phone, allowed, source, event, now))
         if not allowed:
+            # Withdrawing permission must also retire outstanding sales work.
+            db.execute("UPDATE intake_tasks SET kind='withdrawn', details='No further sales contact', "
+                       "state='closed', revision=revision+1, acknowledged=?, changed=? "
+                       "WHERE line=? AND phone=? AND kind IN ('waitlist','owner inquiry')",
+                       (now, now, line, phone))
             db.execute("DELETE FROM sms_written_grants WHERE line=? AND phone=?", (line, phone))
             db.execute("DELETE FROM intake_sessions WHERE line=? AND phone=?", (line, phone))
             db.execute("UPDATE scheduled_messages SET status='canceled' WHERE client_number=? "
@@ -157,7 +162,7 @@ def status(core, attempt, sid, state):
 def emergency(text):
     if re.search(r"\b(gas (?:leak|smell|odor)|smells? (?:of |like )?(?:a )?gas|gas is leaking|leaking gas|(?:smell|odor)(?:s|ing)? (?:like |of )?(?:natural )?gas|rotten eggs)\b", text):
         return "Leave immediately on foot. Call 911 from a safe location. Don't wait for a technician."
-    if re.search(r"\b(carbon monoxide|co alarm|on fire|sparking|smoke filling|emergency help)\b", text):
+    if re.search(r"\b(carbon monoxide|co alarm|co (?:detector|monitor)(?: is)? (?:going off|beeping|sounding|alarming)|on fire|sparking|smoke filling|emergency help)\b", text):
         return "For immediate danger, get to safety and call 911. Don't wait for a text or a technician."
     return ""
 
@@ -170,6 +175,7 @@ def intercept(core, client, caller, body, provider, event):
     stop = (provider == "STOP" or key in core.STOP_KEYWORDS | {"REVOKE", "OPTOUT", "OPT OUT"}
             or re.search(r"\b(stop (?:all |sending |the |sending me )?(?:texts?|texting|messages?|advertising|contact|sms)|"
                          r"do ?n'?t (?:ever )?(?:text|message|contact)|unsubscribe|revoke (?:my )?consent|"
+                         r"(?:stop|quit) (?:messaging|texting)|(?:do not|don't) want (?:any )?(?:more )?(?:texts?|sms|messages)|"
                          r"no more (?:texts|sms|messages)|take me off|opt me out|please stop$|remove me|leave me alone)\b", text))
     danger = emergency(text)
     if stop:

@@ -96,3 +96,59 @@ def test_no_model_fallback_keeps_owner_informed(exchange):
 def test_direct_person_and_cost(exchange):
     answer, tasks = exchange("How much for the visit and can you have a human call me?")
     assert "fee" in answer and tasks == ["callback"]
+
+
+@pytest.mark.parametrize("question, expected", [
+    ("Do I have to switch carriers?", "forwarding"),
+    ("Can this separate two branches?", "location"),
+    ("What if someone hangs up before making a selection?", "without pressing 1"),
+    ("Do you send my crew or do I?", "your team confirms"),
+])
+def test_owner_routing_questions(exchange, question, expected):
+    exchange("Tell me more", True)
+    reply, tasks = exchange(question, True)
+    assert expected in reply and "fee" not in reply and not tasks
+
+
+def test_neighbor_helping_is_not_a_disclosure_request(exchange):
+    exchange("Call me")
+    reply, tasks = exchange("Nothing needed anymore, neighbor sorted it")
+    assert "closed" in reply and tasks == ["closed"]
+
+
+def test_fee_word_boundary(exchange):
+    reply, _ = exchange("Can you separate two work orders?")
+    assert "fee" not in reply
+
+
+def test_prior_window_not_a_new_request(exchange, env):
+    from types import SimpleNamespace
+    model = MagicMock()
+    model.with_options.return_value.messages.create.return_value = SimpleNamespace(content=[
+        SimpleNamespace(type="tool_use", name="extract_request",
+                        input={"intent": "existing_visit", "time": "10-12"})])
+    env.monkeypatch.setattr(env.core, "ai_client", model)
+    _, tasks = exchange("My slot was 10-12 and nobody has shown")
+    assert tasks == ["dispatch"]
+    with env.core.get_db() as db:
+        note = db.execute("SELECT details FROM intake_tasks").fetchone()[0]
+    assert "Reported window: 10-12" in note and "Requested: 10-12" not in note
+
+
+def test_trip_estimate_is_not_an_installation(exchange):
+    answer, tasks = exchange("Can I get a ballpark for a guy coming out?")
+    assert "fee" in answer and not tasks
+
+
+def test_work_hours_are_not_requested_times(exchange, env):
+    from types import SimpleNamespace
+    model = MagicMock()
+    model.with_options.return_value.messages.create.return_value = SimpleNamespace(content=[
+        SimpleNamespace(type="tool_use", name="extract_request",
+                        input={"intent": "service", "issue": "Fan failed", "time": "five"})])
+    env.monkeypatch.setattr(env.core, "ai_client", model)
+    answer, tasks = exchange("Fan failed. I get off work at five")
+    assert "what day" in answer and not tasks
+    import json
+    facts = json.loads(sms_queue.current(env.core, LINE, PHONE)["facts"])
+    assert facts["issue"] == "Fan failed" and "time" not in facts

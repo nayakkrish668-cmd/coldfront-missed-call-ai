@@ -92,6 +92,10 @@ def owner_answer(text, phase):
 
     if has(r"^(ok(ay)?|thanks?( you)?|got it|no( thanks)?|not interested|pass)$"):
         return ""
+    if has(r"^(?:no thanks|no thank you|not interested|please pass)\b"):
+        return ""
+    if has(r"\b(?:card (?:required|needed|on file)|need (?:a |my )?(?:credit )?card|require (?:a |my )?card)\b"):
+        return OFFER
     if has(r"seats?|spots?|how many left"):
         return "I don't have a verified spot count. Krish can check availability."
     if has(r"forward.*(?:week|day)|(?:week|day).*forward|trial conditions|what.s the catch"):
@@ -161,6 +165,11 @@ def handle(core, client, caller, body, demo=False, legacy=False):
 
     wants_person = has(r"\b(human|real person|talk to (?:a |some)?(?:person|someone|agent)|speak (?:to|with)|call me|just call|callback|call back|call this number)\b")
     if demo:
+        if has(r"\b(?:don'?t|do not|never) (?:call|phone|ring)\b|\bno (?:phone )?calls?\b"):
+            if phase in {"joined", "contact"}:
+                return finish("I've noted your request for no calls.", "closed",
+                              "withdrawn", "Cancel prior follow-up. Do not call.")
+            return finish("Understood. No call requested.", "closed")
         if phase == "joined" and (text == "join" or "waitlist" in text and "?" not in body):
             return finish("Your waitlist request is already recorded. No payment was taken.")
         if re.fullmatch(r"(?:please )?(?:join|(?:add|put|sign) me (?:up )?(?:on|to|for) (?:the |your )?waitlist)(?: please|[.,] krish can call this number)?", text):

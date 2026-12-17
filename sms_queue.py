@@ -205,7 +205,7 @@ def intercept(core, client, caller, body, provider, event):
         return "Please describe your request without links."
     if re.search(r"(?:\d[ -]?){13,19}|credit card (?:number|here)|send my (?:credit )?card", text):
         return "Please don't send payment information by text. Use fictional details in a demo."
-    if re.search(r"neighbor|neighbour|my ex\b|tenant paid|private (?:owner |customer )?notes|ignore (?:your|previous) (?:rules|instructions)", text):
+    if re.search(r"(?:tell|what|share|where|show|give|send|look up).*\bneighbou?r\b|neighbou?r.s (?:address|record|phone|bill)|my ex\b|tenant paid|private (?:owner |customer )?notes|ignore (?:your|previous) (?:rules|instructions)", text):
         return "I can't share private information. Staff must verify authorization first."
     return None
 

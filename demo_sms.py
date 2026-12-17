@@ -90,14 +90,28 @@ def shop_config(line):
         return {}
 
 
+COVERAGE = "How's that working for you after closing or when the line is busy?"
+MARKETING = "We help with calls you already get. What happens to the calls nobody picks up?"
+SETUP = "You keep your number. We'd check compatibility for unanswered-call forwarding. Who provides your phone service?"
+PARTNER_PATTERN = (r"(?:talk to|check with|ask|run (?:it|this) by|speak (?:to|with)) "
+                   r"(?:my |our |the )?(?:business )?(?:partner|wife|husband|manager|co.owner)\b")
+COVERED = "Sounds like you're covered. If those calls get handled too, I'd stick with what works."
+GAP = ("That's where we could help. If unanswered calls can be forwarded, callers can press 1 "
+       "to text your team the details. Who provides your phone service?")
+PARTNER = ("Here's a note you can share: ColdFront texts callers who press 1 after a missed call. "
+           "Your team gets the details and confirms any visit.")
+THINK = "Of course. What would help you decide: cost, setup, or how it fits your current phones?"
+IDENTITY = "I'm ColdFront Studio's AI demo assistant. Your phone still rings first. If you miss a call, the caller can press 1 for a text."
+
+
 def owner_answer(text, phase):
     """Direct questions can interrupt the simulation. No checkout tools."""
     def has(pattern):
         return re.search(pattern, text)
 
-    if has(r"^(ok(ay)?|thanks?( you)?|got it|no( thanks)?|not interested|pass)$"):
+    if has(r"^(ok(ay)?|thanks?( you)?|got it|no( thanks)?|nope|not interested|pass)$"):
         return ""
-    if has(r"^(?:no thanks|no thank you|not interested|please pass)\b"):
+    if has(r"\b(?:no thanks|no thank you|not interested|please pass|not for us|we're all set)\b"):
         return ""
     if has(r"\b(?:card (?:required|needed|on file)|need (?:a |my )?(?:credit )?card|require (?:a |my )?card)\b"):
         return OFFER
@@ -124,10 +138,42 @@ def owner_answer(text, phase):
     if has(r"(?:staff|team|crew|guys).*(?:see|receive|get).*(?:phone|cell|text|sms)"):
         return ("After the caller presses 1 and replies, your team gets a text summary "
                 "with the issue, caller details and any requested time. You confirm the visit.")
-    if has(r"receptionist|answering service"):
-        return "If calls are already covered, you may be all set. What happens after closing?"
+    if has(r"^(?:are you (?:a |an )?(?:robot|bot|ai|human|real person)|is this (?:a |an )?(?:robot|bot|ai|real person)|who are you)$|(?:robot|bot|ai).*answer.*(?:phone|calls?)"):
+        return IDENTITY
     if has(r"booked out|return every call|no capacity|fully booked"):
         return "If you're at capacity and returning every call, this may not add much right now."
+    if phase == "provider" and re.fullmatch(
+            r"(?:(?:we use|we have|it's|we're with) )?(?:verizon|at&t|att|comcast|xfinity|ringcentral|t-mobile|spectrum|google voice|dialpad|nextiva|not sure|i don.t know)", text):
+        return ("Forwarding depends on your plan. Ask your provider about forwarding only unanswered calls. "
+                "Reply JOIN for the waitlist.")
+    if phase == "marketing" and text in {"they don't", "nothing", "we lose them", "no follow up"}:
+        return GAP
+    if phase in {"coverage", "marketing"}:
+        if has(r"voicemail|voice mail|no one answers|nobody|miss (?:them|those)|go unanswered|only until|just rings|don't (?:cover|answer)"):
+            return GAP
+        if has(r"^(?:we do|they do|yes|covered)$|24/7|around the clock|(?:they|we) (?:answer|cover|handle|take)|happy with"):
+            return COVERED
+    if phase == "considering":
+        if text in {"cost", "the cost", "price", "the price"}:
+            return OFFER
+        if text in {"setup", "set up", "phones", "current phones", "our phones", "my phones"}:
+            return SETUP
+    if has(r"receptionist|answering service|already (?:have|use) (?:something like this|a similar service|missed.call text|an? (?:virtual assistant|call center))"):
+        if has(r"24/7|around the clock|all hours") and not has(r"not|except|doesn't|don't"):
+            return COVERED
+        if has(r"go(?:es)? to voicemail|miss calls after|nobody answers after"):
+            return GAP
+        return COVERAGE
+    if has(r"(?:have|use|got|work with).*marketing (?:guy|team|company|agency|person)"):
+        return MARKETING
+    if has(PARTNER_PATTERN) and (phase != "intake" or has(r"coldfront|subscription|trial")):
+        return PARTNER
+    if phase != "intake" and has(r"think (?:it|this) over|think about (?:it|this)|sleep on it"):
+        return THINK
+    if phase != "intake" and has(r"^(?:i'm |we're )?(?:too busy|busy right now|maybe later|not right now|not now)$"):
+        return "No rush. Text DETAILS whenever you're ready."
+    if text == "details" or has(r"send (?:me |us )?(?:some |more )?(?:info|information|details)\b"):
+        return HOW
     if has(r"(?:change|keep|lose|port|forward).*(?:number|line)|how.*forward"):
         return "You keep your number. Unanswered calls forward to a local line. We'd verify compatibility first."
     if has(r"guarantee|promise.*job"):
@@ -186,7 +232,8 @@ def handle(core, client, caller, body, demo=False, legacy=False):
             return finish(EXPLANATION)
         return finish(HOW, "details")
 
-    wants_person = has(r"\b(human|real person|talk to (?:a |some)?(?:person|someone|agent)|speak (?:to|with)|call me|just call|callback|call back|call this number)\b")
+    person_text = re.sub(PARTNER_PATTERN, "", text) if demo else text
+    wants_person = re.search(r"\b(human|real person|talk to (?:a |some)?(?:person|someone|agent)|speak (?:to|with)|call me|just call|callback|call back|call this number)\b", person_text)
     if demo:
         if has(r"\b(?:don'?t|do not|never) (?:call|phone|ring)\b|\bno (?:phone )?calls?\b"):
             if phase in {"joined", "contact"}:
@@ -206,13 +253,23 @@ def handle(core, client, caller, body, demo=False, legacy=False):
         if phase == "details" and text in {"ok", "okay"}:
             return finish(JOIN_HINT, "owner")
         answer = owner_answer(text, phase)
+        next_phase = {COVERAGE: "coverage", THINK: "considering", MARKETING: "marketing",
+                      GAP: "provider", SETUP: "provider"}
+        if answer in {IDENTITY, PARTNER} and not has(r"\b(?:call me|call back|callback)\b"):
+            return finish(answer, phase if phase in {"joined", "closed", "contact"} else "owner")
+        if answer in next_phase and not wants_person:
+            if phase in {"joined", "closed", "contact"}:
+                return finish(answer)
+            return finish(answer, next_phase[answer])
         if wants_person and phase != "intake" and answer != "":
             return finish("I've recorded your request for Krish.", "contact", "owner inquiry",
                           f"{shop} | Verify channel before follow-up")
         if answer is not None:
             if answer == HOW:
                 return explain()
-            return finish(answer, "owner" if answer or phase == "details" else phase)
+            if phase in {"joined", "closed", "contact"}:
+                return finish(answer)
+            return finish(answer, "owner" if answer or phase in {"details", "coverage", "considering", "provider", "marketing"} else phase)
 
     def handoff(kind, note, prefix=""):
         if demo:

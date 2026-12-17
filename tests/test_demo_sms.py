@@ -175,3 +175,62 @@ def test_joined_owner_can_ask_again(demo):
     assert sms(demo, "Tell me more") == demo_sms.EXPLANATION
     assert not sms(demo, "OK")
     assert demo.tw.messages.create.call_count == 1
+
+
+@pytest.mark.parametrize("objection, followup, expected", [
+    ("We have a receptionist", "They cover those calls too", "stick with"),
+    ("We already have something like this", "They don't answer then", "forwarded"),
+    ("We use an answering service", "It goes to voicemail", "forwarded"),
+    ("I need to think about it", "cost", "$397"),
+    ("I need to think about it", "setup", "forwarding"),
+    ("Maybe later", "DETAILS", "Reply JOIN"),
+])
+def test_caller_guide_dialogue(demo, objection, followup, expected):
+    sms(demo, "Tell me more")
+    first = sms(demo, objection)
+    assert first and first.count("?") <= 1
+    assert expected in sms(demo, followup)
+    assert not demo.tw.messages.create.called
+
+
+@pytest.mark.parametrize("message, expected", [
+    ("We already have a marketing guy", "already get"),
+    ("We have a 24/7 answering service", "stick with"),
+    ("I need to speak with my partner", "share"),
+    ("Are you a real person?", "AI demo"),
+    ("Is a robot answering my phone?", "rings first"),
+    ("Just send me some info", "Reply JOIN"),
+    ("We have a receptionist, not interested", ""),
+    ("No thanks, I need to think about it", ""),
+    ("I have a receptionist but do I need a card?", "$397"),
+])
+def test_caller_guide_no_unrequested_alert(demo, message, expected):
+    sms(demo, "Tell me more")
+    reply = sms(demo, message)
+    assert expected in reply if expected else not reply
+    assert not demo.tw.messages.create.called
+
+
+def test_partner_mention_preserves_demo_intake(demo):
+    model(demo, issue="AC broken")
+    reply = sms(demo, "AC broken, need to speak with my partner")
+    assert "name" in reply and "ColdFront" not in reply
+
+
+def test_marketing_gap_to_provider(demo):
+    assert "already get" in sms(demo, "We already have a marketing team")
+    assert "forwarded" in sms(demo, "Nothing")
+    assert "depends on your plan" in sms(demo, "Verizon")
+    assert not demo.tw.messages.create.called
+
+
+def test_partner_with_explicit_contact(demo):
+    sms(demo, "Tell me more")
+    assert "recorded" in sms(demo, "I need to speak with my partner. Please call me.")
+    assert demo.tw.messages.create.call_count == 1
+
+
+def test_no_stops_marketing_questions(demo):
+    sms(demo, "We have a marketing team")
+    assert not sms(demo, "No")
+    assert not demo.tw.messages.create.called

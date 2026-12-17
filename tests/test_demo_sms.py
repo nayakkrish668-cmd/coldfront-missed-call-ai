@@ -234,3 +234,80 @@ def test_no_stops_marketing_questions(demo):
     sms(demo, "We have a marketing team")
     assert not sms(demo, "No")
     assert not demo.tw.messages.create.called
+
+
+@pytest.mark.parametrize("message, expected", [
+    ("We have a receptionist and $397 is too much", "voicemail"),
+    ("We have a receptionist, how much is it?", "$397"),
+    ("Our answering service misses calls after hours", "forwarded"),
+    ("I have to ask my partner, what does it cost?", "$397"),
+    ("We have an answering service but need a card for the trial?", "Card required"),
+    ("Already booked out. We return every call.", "may not"),
+    ("We have a receptionist but don't sign me up", ""),
+    ("No, we already use an answering service", ""),
+    ("Too expensive, don't sign me up", ""),
+    ("I'll pass, even with a discount", ""),
+    ("Do not add me to the waitlist, call me never", ""),
+])
+def test_stacked_objections(demo, message, expected):
+    sms(demo, "Tell me more")
+    reply = sms(demo, message)
+    assert expected in reply if expected else not reply
+    assert not demo.tw.messages.create.called
+
+
+@pytest.mark.parametrize("message", [
+    "Could you do $200 a month?", "First month half off?",
+    "Can you take 250?", "How about $99/mo?", "Is it negotiable?",
+    "What if I pay annually?", "Could we get 20% off?",
+    "I have to ask my partner, can you lower the price?",
+    "Our receptionist handles most calls. Any discount?",
+])
+def test_no_unapproved_deals(demo, message):
+    sms(demo, "Tell me more")
+    reply = sms(demo, message)
+    assert "can't approve" in reply and demo_sms.OFFER in reply
+    assert "http" not in reply and not demo.tw.messages.create.called
+
+
+@pytest.mark.parametrize("message", ["Maybe", "IDK", "Depends", "I'm not sure", "Hmm"])
+def test_uncertainty_is_not_consent(demo, message):
+    sms(demo, "Tell me more")
+    assert "cost" in sms(demo, message)
+    assert "No rush" in sms(demo, message)
+    assert not demo.tw.messages.create.called
+
+
+def test_unsure_about_coverage(demo):
+    sms(demo, "We have a receptionist")
+    assert "after closing" in sms(demo, "Not sure")
+    assert not demo.tw.messages.create.called
+
+
+@pytest.mark.parametrize("answer", ["At night", "Sometimes", "Only after hours"])
+def test_cost_and_coverage_followup(demo, answer):
+    assert "voicemail" in sms(demo, "We have a receptionist and $397 is too much")
+    assert "forwarded" in sms(demo, answer)
+    assert not demo.tw.messages.create.called
+
+
+@pytest.mark.parametrize("question", [
+    "Is the trial free for 60 days?", "Is the monthly fee $397/month?",
+    "Do I pay $0 today for the trial?",
+])
+def test_confirming_terms_is_not_negotiation(demo, question):
+    sms(demo, "Tell me more")
+    assert sms(demo, question) == demo_sms.OFFER
+    assert not demo.tw.messages.create.called
+
+
+def test_value_check_preserves_consent_keyword(demo):
+    assert "When do calls" in sms(demo, "We have a receptionist and $397 is too much")
+    assert "resubscribed" in sms(demo, "YES")
+    assert not demo.tw.messages.create.called
+
+
+def test_value_check_no_gap(demo):
+    sms(demo, "We have a receptionist and $397 is too much")
+    assert "stick with" in sms(demo, "Never")
+    assert not demo.tw.messages.create.called

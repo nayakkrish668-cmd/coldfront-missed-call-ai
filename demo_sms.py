@@ -104,6 +104,46 @@ THINK = "Of course. What would help you decide: cost, setup, or how it fits your
 IDENTITY = "I'm ColdFront Studio's AI demo assistant. Your phone still rings first. If you miss a call, the caller can press 1 for a text."
 
 
+EXISTING = (r"receptionist|answering service|already (?:have|use) (?:something like this|"
+            r"a similar service|missed.call text|an? (?:virtual assistant|call center))")
+COUNTEROFFER = (r"\b(?:discounts?|cheaper|negotiable|half (?:off|price)|price match|match (?:their|that) price|"
+                r"(?:lower|reduce|cut|drop|budge on) (?:the |your |that )?(?:price|fee|rate)|"
+                r"(?:do|take|accept|match|afford|offer) (?:only )?\$?\d+\b(?! (?:days?|weeks?|months?|hours?|shops?))|"
+                r"(?:for|pay) \$(?!0\b|397\b)\d+|pay (?:annually|yearly)|annual (?:plan|price|rate|billing))|"
+                r"\d+% off|\$(?!397\b)\d+\s*(?:/mo|a month|per month|instead|max|is my budget)")
+VAGUE = {"maybe", "idk", "not sure", "i'm not sure", "i don't know", "it depends", "depends", "hmm"}
+
+
+VALUE_CHECK = ("If your team already covers every call, paying extra may not make sense. "
+               "When do calls still go to voicemail, if ever?")
+
+
+def sales_objection(text, phase):
+    """Answer the concrete concern first. Never treat uncertainty as consent."""
+    existing = re.search(EXISTING, text)
+    if re.search(COUNTEROFFER, text):
+        return "I can't approve a different price or billing plan. " + OFFER
+    if phase == "value_check" and text in {"never", "none", "they don't", "almost never"}:
+        return COVERED
+    if phase == "value_check" and text in {"sometimes", "some", "a few", "only after hours", "after hours", "mostly weekends", "weekends", "at night", "when busy"}:
+        return GAP
+    if phase != "provider" and text in VAGUE:
+        if phase in {"considering", "joined", "contact", "closed"}:
+            return "No rush. You can ask a question here anytime."
+        if phase in {"coverage", "marketing", "value_check"}:
+            return "One way to check is to call your shop after closing and see what a new customer hears."
+        return THINK
+    if re.search(r"expensive|too (?:high|much)|costly|out of (?:our|my) budget", text):
+        if existing:
+            return VALUE_CHECK
+    if re.search(r"how much|what.*(?:cost|price|charge)|monthly fee|price per month", text):
+        if existing:
+            return OFFER + " It only makes sense if calls still slip through."
+        if re.search(PARTNER_PATTERN, text):
+            return "Here's the pricing to share. " + OFFER
+    return None
+
+
 def owner_answer(text, phase):
     """Direct questions can interrupt the simulation. No checkout tools."""
     def has(pattern):
@@ -113,6 +153,13 @@ def owner_answer(text, phase):
         return ""
     if has(r"\b(?:no thanks|no thank you|not interested|please pass|not for us|we're all set)\b"):
         return ""
+    if has(r"\b(?:don't|do not|never) (?:sign me up|add me|enroll me|put me on|send (?:me )?(?:a )?link)|"
+           r"\b(?:not signing up|i'll pass|we'll pass|no deal)\b|^no[,! ;.]+(?:we |i |thanks|too expensive)"):
+        return ""
+    if phase != "intake" or has(r"coldfront|subscription|per month|a month|/mo|founding|monthly|receptionist|answering service"):
+        objection = sales_objection(text, phase)
+        if objection is not None:
+            return objection
     if has(r"\b(?:card (?:required|needed|on file)|need (?:a |my )?(?:credit )?card|require (?:a |my )?card)\b"):
         return OFFER
     if has(r"seats?|spots?|how many left"):
@@ -148,7 +195,7 @@ def owner_answer(text, phase):
                 "Reply JOIN for the waitlist.")
     if phase == "marketing" and text in {"they don't", "nothing", "we lose them", "no follow up"}:
         return GAP
-    if phase in {"coverage", "marketing"}:
+    if phase in {"coverage", "marketing", "value_check"}:
         if has(r"voicemail|voice mail|no one answers|nobody|miss (?:them|those)|go unanswered|only until|just rings|don't (?:cover|answer)"):
             return GAP
         if has(r"^(?:we do|they do|yes|covered)$|24/7|around the clock|(?:they|we) (?:answer|cover|handle|take)|happy with"):
@@ -158,10 +205,10 @@ def owner_answer(text, phase):
             return OFFER
         if text in {"setup", "set up", "phones", "current phones", "our phones", "my phones"}:
             return SETUP
-    if has(r"receptionist|answering service|already (?:have|use) (?:something like this|a similar service|missed.call text|an? (?:virtual assistant|call center))"):
+    if has(EXISTING):
         if has(r"24/7|around the clock|all hours") and not has(r"not|except|doesn't|don't"):
             return COVERED
-        if has(r"go(?:es)? to voicemail|miss calls after|nobody answers after"):
+        if has(r"go(?:es)? to voicemail|miss(?:es)? (?:calls|them) after|nobody answers after"):
             return GAP
         return COVERAGE
     if has(r"(?:have|use|got|work with).*marketing (?:guy|team|company|agency|person)"):
@@ -254,7 +301,7 @@ def handle(core, client, caller, body, demo=False, legacy=False):
             return finish(JOIN_HINT, "owner")
         answer = owner_answer(text, phase)
         next_phase = {COVERAGE: "coverage", THINK: "considering", MARKETING: "marketing",
-                      GAP: "provider", SETUP: "provider"}
+                      GAP: "provider", SETUP: "provider", VALUE_CHECK: "value_check"}
         if answer in {IDENTITY, PARTNER} and not has(r"\b(?:call me|call back|callback)\b"):
             return finish(answer, phase if phase in {"joined", "closed", "contact"} else "owner")
         if answer in next_phase and not wants_person:
@@ -269,7 +316,7 @@ def handle(core, client, caller, body, demo=False, legacy=False):
                 return explain()
             if phase in {"joined", "closed", "contact"}:
                 return finish(answer)
-            return finish(answer, "owner" if answer or phase in {"details", "coverage", "considering", "provider", "marketing"} else phase)
+            return finish(answer, "owner" if answer or phase in {"details", "coverage", "considering", "provider", "marketing", "value_check"} else phase)
 
     def handoff(kind, note, prefix=""):
         if demo:

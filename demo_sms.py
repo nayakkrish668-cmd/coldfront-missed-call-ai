@@ -287,12 +287,20 @@ def handle(core, client, caller, body, demo=False, legacy=False):
                 return finish("I've noted your request for no calls.", "closed",
                               "withdrawn", "Cancel prior follow-up. Do not call.")
             return finish("Understood. No call requested.", "closed")
+        if phase == "joined" and (
+            text in {"huh", "what", "wait what", "i'm confused", "im confused", "what now",
+                     "what happened", "what does that mean", "what do you mean", "what did i join",
+                     "what waitlist", "what's next", "whats next", "what did i sign up for",
+                     "did i get charged", "did you charge me", "am i signed up"}
+            or (not text and "?" in body)
+        ):
+            return finish("JOIN added your request to the ColdFront waitlist. You haven't started a subscription or been charged. What would you like to know?")
         if phase == "joined" and (text == "join" or "waitlist" in text and "?" not in body):
             return finish("Your waitlist request is already recorded. No payment was taken.")
         if re.fullmatch(r"(?:please )?(?:join|(?:add|put|sign) me (?:up )?(?:on|to|for) (?:the |your )?waitlist)(?: please|[.,] krish can call this number)?", text):
             facts.clear()
             channel = "Call requested" if "call this number" in text else "Verify contact permission"
-            return finish("Your waitlist request is recorded for Krish. No payment was taken.",
+            return finish("Your ColdFront waitlist request is recorded for Krish. No subscription started and no payment was taken.",
                           "joined", "waitlist", f"{shop} | {channel} | No checkout")
         if has(r"\b(?:resume|restart) (?:the )?demo\b"):
             return finish(QUESTIONS[next((k for k in QUESTIONS if k not in facts), "issue")], "intake")

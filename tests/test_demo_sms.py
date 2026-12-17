@@ -311,3 +311,32 @@ def test_value_check_no_gap(demo):
     sms(demo, "We have a receptionist and $397 is too much")
     assert "stick with" in sms(demo, "Never")
     assert not demo.tw.messages.create.called
+
+
+@pytest.mark.parametrize("question", ["HUH", "???", "Wait what?", "What did I join?",
+                                       "Did I get charged?", "I’m confused", "What's next?"])
+def test_waitlist_clarification_stays_private(demo, question):
+    assert PHONE != demo.core.FORWARD_TO
+    assert "JOIN" in sms(demo, "How does this work")
+    confirmation = sms(demo, "JOIN")
+    alert = demo.tw.messages.create.call_args.kwargs
+    assert alert["to"] == demo.core.FORWARD_TO
+    assert "ColdFront owner alert" in alert["body"] and PHONE in alert["body"]
+    assert "recorded" in confirmation
+    answer = sms(demo, question)
+    assert "waitlist" in answer and "haven't started" in answer
+    for reply in (confirmation, answer):
+        assert all(x not in reply for x in (PHONE, "owner alert", "Verify contact", "http", "No checkout"))
+    assert "already recorded" in sms(demo, "JOIN")
+    assert demo.tw.messages.create.call_count == 1
+
+
+def test_owner_self_test_gets_one_labeled_alert(demo):
+    demo.monkeypatch.setattr(demo.core, "FORWARD_TO", PHONE)
+    demo.monkeypatch.setitem(demo.core.DEFAULT_CLIENT, "forward_to", PHONE)
+    sms(demo, "How does this work")
+    assert "recorded" in sms(demo, "JOIN")
+    assert "waitlist" in sms(demo, "HUH")
+    demo.tw.messages.create.assert_called_once()
+    alert = demo.tw.messages.create.call_args.kwargs
+    assert alert["to"] == PHONE and alert["body"].startswith("ColdFront owner alert")

@@ -120,7 +120,8 @@ def test_playbook(run, case):
         answer = owner("Maybe but tell me more.")
         assert all(v in answer for v in ("number", "press 1", "team")) and not rows()
     elif case == "O02":
-        owner("Tell me more")
+        assert "reply join" in owner("Tell me more")
+        assert "reply join" in owner("Okay!") and not tw.called and not rows()
         assert not owner("OK") and not tw.called and not rows()
     elif case == "O03":
         answer = owner("How much? Do I need a card?")

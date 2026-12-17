@@ -17,8 +17,10 @@ QUESTIONS = {
 }
 OFFER = ("The first 5 Founding Shops get 60 days free from go-live. Card required, "
          "$0 today, no setup fee. Then $397/month unless you cancel before day 60.")
-HOW = ("You keep your number. When you miss a call, the caller can press 1 for a text. "
-       "Your team gets the details and decides when to call back.")
+EXPLANATION = ("You keep your number. When you miss a call, the caller can press 1 for a text. "
+               "We collect the job details and text your team.")
+HOW = EXPLANATION + " Reply JOIN for the waitlist."
+JOIN_HINT = "Want Krish to follow up? Reply JOIN for the waitlist. No payment needed."
 CHECKOUT = "Checkout isn't open right now. Would you like Krish to follow up about the waitlist?"
 EXTRACT = {
     "name": "extract_request",
@@ -179,6 +181,11 @@ def handle(core, client, caller, body, demo=False, legacy=False):
             return [] if queue.control(core, line, caller) is False else ["Please resend that for the current request."]
         return [reply] if reply else []
 
+    def explain():
+        if phase in {"joined", "contact", "closed"}:
+            return finish(EXPLANATION)
+        return finish(HOW, "details")
+
     wants_person = has(r"\b(human|real person|talk to (?:a |some)?(?:person|someone|agent)|speak (?:to|with)|call me|just call|callback|call back|call this number)\b")
     if demo:
         if has(r"\b(?:don'?t|do not|never) (?:call|phone|ring)\b|\bno (?:phone )?calls?\b"):
@@ -195,12 +202,17 @@ def handle(core, client, caller, body, demo=False, legacy=False):
                           "joined", "waitlist", f"{shop} | {channel} | No checkout")
         if has(r"\b(?:resume|restart) (?:the )?demo\b"):
             return finish(QUESTIONS[next((k for k in QUESTIONS if k not in facts), "issue")], "intake")
+        # Only clarify once, immediately after explaining the service.
+        if phase == "details" and text in {"ok", "okay"}:
+            return finish(JOIN_HINT, "owner")
         answer = owner_answer(text, phase)
         if wants_person and phase != "intake" and answer != "":
             return finish("I've recorded your request for Krish.", "contact", "owner inquiry",
                           f"{shop} | Verify channel before follow-up")
         if answer is not None:
-            return finish(answer, "owner" if answer else phase)
+            if answer == HOW:
+                return explain()
+            return finish(answer, "owner" if answer or phase == "details" else phase)
 
     def handoff(kind, note, prefix=""):
         if demo:
@@ -281,7 +293,7 @@ def handle(core, client, caller, body, demo=False, legacy=False):
             "decline": "", "ambiguous": "Do you mean ColdFront or the HVAC service?",
         }
         if intent in answers:
-            return finish(answers[intent], "owner")
+            return explain() if intent == "owner_details" else finish(answers[intent], "owner")
         if phase not in {"intake", "callback_offer"}:
             return finish("I don't have that detail. Would you like Krish to follow up?")
     if intent == "decline":

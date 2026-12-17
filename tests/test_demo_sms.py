@@ -65,7 +65,8 @@ def test_demo_full_flow(demo):
     assert sms_queue.current(demo.core, demo.core.TWILIO_NUMBER, PHONE)["facts"] == "{}"
     offer = sms(demo, "Maybe but tell me more")
     assert offer == demo_sms.HOW
-    assert not sms(demo, "Ok", sid="SM1")
+    assert sms(demo, "Ok", sid="SM1") == demo_sms.JOIN_HINT
+    assert not sms(demo, "okay")
     assert not demo.tw.messages.create.called
     assert "recorded" in sms(demo, "JOIN", sid="SM2")
     assert not sms(demo, "JOIN", sid="SM2")
@@ -95,7 +96,7 @@ def test_pre_deployment_handoff(env, legacy):
     else:
         c.claim_request_once(f"demo_wrapup:{PHONE}")
     assert sms(env, "Maybe but tell me more") == demo_sms.HOW
-    assert not sms(env, "Ok")
+    assert sms(env, "Ok") == demo_sms.JOIN_HINT
     assert not env.tw.messages.create.called
 
 
@@ -152,3 +153,25 @@ def test_combined_request_and_yes(demo):
     assert sms(demo, "SETUP") == demo_sms.OFFER
     assert "resubscribed" in sms(demo, "Yes")
     assert not demo.tw.messages.create.called
+
+@pytest.mark.parametrize("decline", ["no thanks", "not interested", "pass", "thanks"])
+def test_no_waitlist_nudge_after_decline(demo, decline):
+    assert not sms(demo, "Ok")
+    assert "JOIN" in sms(demo, "Tell me more")
+    assert not sms(demo, decline)
+    assert not sms(demo, "OK")
+    assert not demo.tw.messages.create.called
+
+
+def test_details_opt_out(demo):
+    assert "JOIN" in sms(demo, "How does this work?")
+    assert "unsubscribed" in sms(demo, "STOP")
+    assert not sms(demo, "Okay!")
+    assert not demo.tw.messages.create.called
+
+
+def test_joined_owner_can_ask_again(demo):
+    assert "recorded" in sms(demo, "JOIN")
+    assert sms(demo, "Tell me more") == demo_sms.EXPLANATION
+    assert not sms(demo, "OK")
+    assert demo.tw.messages.create.call_count == 1

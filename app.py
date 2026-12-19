@@ -1780,6 +1780,12 @@ def kickoff_onboarding(
 # a worker restart, and we don't want prospect demo chatter mixed into
 # the real customer consent/message tables above.
 # ---------------------------------------------------------------------
+# Every spoken line uses this voice. Without it, Twilio falls back to the
+# account default, which is usually a robotic standard voice that makes
+# callers hang up. Google Chirp3-HD is Twilio's most natural-sounding option.
+# Override with SAY_VOICE on Render (e.g. Polly.Joanna-Generative) if needed.
+SAY_VOICE = os.environ.get("SAY_VOICE", "Google.en-US-Chirp3-HD-Aoede")
+
 MAX_DEMO_TURNS = 6  # caps a stray/looping call so it can't run up the API bill
 
 _demo_sessions: dict[str, list[dict]] = {}
@@ -1806,7 +1812,12 @@ you were answering a real call for a {BUSINESS_TRADE} business, so they can \
 hear how it would actually sound.
 - Greet-and-ask has already happened; respond to what they say next
 - Ask what they need (repair, quote, emergency, etc.), as a real receptionist would
-- Try to gather: their name, a short description of the issue, and a preferred day/time
+- Try to gather: their name, a short description of the issue, the address or area, \
+and the best number to reach them
+- Don't book or promise a time slot; say the team will call or text them back shortly to schedule
+- Treat no heat, no AC in extreme weather, gas smell, water leaking, or anyone vulnerable \
+(elderly, baby, medical) as urgent: say you're flagging it as urgent for the on-call tech. \
+If they mention a gas smell, tell them to leave the house and call the gas company or 911 first
 - Keep every reply SHORT and natural (1-2 sentences) — this is spoken out loud, not read
 - If they ask what this is or how it works, briefly explain: this is a live demo of an \
 AI receptionist that answers calls and can also text back anyone who calls when the \
@@ -1894,10 +1905,10 @@ def voice_demo():
 
     vr = VoiceResponse()
     gather = _demo_gather(mode)
-    gather.say(DEMO_GREETINGS[mode])
+    gather.say(DEMO_GREETINGS[mode], voice=SAY_VOICE)
     vr.append(gather)
     # If Gather's own action callback never fires, don't just hang silently.
-    vr.say("Didn't catch that — thanks for trying the demo, bye for now!")
+    vr.say("Didn't catch that — thanks for trying the demo, bye for now!", voice=SAY_VOICE)
     vr.hangup()
     return Response(str(vr), mimetype="text/xml")
 
@@ -1917,13 +1928,13 @@ def voice_demo_respond():
         _demo_empty_streak[call_sid] = streak
         if streak >= 2:
             log_event("demo_call_ended_silence", call_sid=call_sid)
-            vr.say(DEMO_CLOSING_LINE)
+            vr.say(DEMO_CLOSING_LINE, voice=SAY_VOICE)
             vr.hangup()
         else:
             gather = _demo_gather(mode)
-            gather.say("Sorry, I didn't catch that — go ahead, I'm listening.")
+            gather.say("Sorry, I didn't catch that — go ahead, I'm listening.", voice=SAY_VOICE)
             vr.append(gather)
-            vr.say(DEMO_CLOSING_LINE)
+            vr.say(DEMO_CLOSING_LINE, voice=SAY_VOICE)
             vr.hangup()
         return Response(str(vr), mimetype="text/xml")
 
@@ -1936,8 +1947,8 @@ def voice_demo_respond():
     if turns_so_far >= MAX_DEMO_TURNS * 2 or wants_to_end:
         if not wants_to_end:
             reply_text = _demo_ai_reply(call_sid, mode, caller_said)
-            vr.say(reply_text)
-        vr.say(DEMO_CLOSING_LINE)
+            vr.say(reply_text, voice=SAY_VOICE)
+        vr.say(DEMO_CLOSING_LINE, voice=SAY_VOICE)
         vr.hangup()
         log_event("demo_call_ended", call_sid=call_sid, reason="sign_off_or_cap")
         _demo_sessions.pop(call_sid, None)
@@ -1948,9 +1959,9 @@ def voice_demo_respond():
     log_event("demo_ai_reply", call_sid=call_sid, reply=reply_text)
 
     gather = _demo_gather(mode)
-    gather.say(reply_text)
+    gather.say(reply_text, voice=SAY_VOICE)
     vr.append(gather)
-    vr.say(DEMO_CLOSING_LINE)
+    vr.say(DEMO_CLOSING_LINE, voice=SAY_VOICE)
     vr.hangup()
     return Response(str(vr), mimetype="text/xml")
 
@@ -1988,7 +1999,7 @@ def voice():
             method="POST",
             action_on_empty_result=True,
         )
-        gather.say(DEMO_ASK_NAME_PROMPT)
+        gather.say(DEMO_ASK_NAME_PROMPT, voice=SAY_VOICE)
         vr.append(gather)
         vr.redirect(f"{PUBLIC_BASE_URL}/voice/demo-name")
         return Response(str(vr), mimetype="text/xml")
@@ -2008,7 +2019,7 @@ def _opt_in_gather_response(client: dict, lead_in: str = "") -> VoiceResponse:
         method="POST",
         action_on_empty_result=True,
     )
-    gather.say(lead_in + build_opt_in_prompt(client))
+    gather.say(lead_in + build_opt_in_prompt(client), voice=SAY_VOICE)
     vr.append(gather)
     # Safety net in case Gather's action callback itself never fires.
     vr.redirect(f"{PUBLIC_BASE_URL}/voice/opt-in")
@@ -2069,9 +2080,9 @@ def voice_opt_in():
         call_sid = request.values.get("CallSid", "")
         if consented and (not call_sid or claim_request_once(f"voice_status:{call_sid}")):
             send_missed_call_text(caller, client)
-            vr.say("Thanks. Check your phone, we just texted you. Reply to see how it works.")
+            vr.say("Thanks. Check your phone, we just texted you. Reply to see how it works.", voice=SAY_VOICE)
         else:
-            vr.say("No problem. To try the demo, call back and press 1 when asked.")
+            vr.say("No problem. To try the demo, call back and press 1 when asked.", voice=SAY_VOICE)
         vr.hangup()
         return Response(str(vr), mimetype="text/xml")
 
@@ -2088,7 +2099,7 @@ def voice_opt_in():
         if consented and (not call_sid or claim_request_once(f"voice_status:{call_sid}")):
             send_missed_call_text(caller, client)
         lead_in = "We just sent you a text. " if consented else ""
-        vr.say(f"{lead_in}To leave a voicemail instead, speak after the tone, then hang up.")
+        vr.say(f"{lead_in}To leave a voicemail instead, speak after the tone, then hang up.", voice=SAY_VOICE)
         vr.record(
             max_length=120,
             play_beep=True,
@@ -2110,7 +2121,7 @@ def voice_opt_in():
         vr.append(dial)
     else:
         # No forwarding number configured — go straight to voicemail-style message.
-        vr.say("Thanks for calling. We can't take your call right now.")
+        vr.say("Thanks for calling. We can't take your call right now.", voice=SAY_VOICE)
         vr.redirect(f"{PUBLIC_BASE_URL}/voice/status?DialCallStatus=no-answer")
     return Response(str(vr), mimetype="text/xml")
 

@@ -65,7 +65,7 @@ def test_demo_full_flow(demo):
     assert sms_queue.current(demo.core, demo.core.TWILIO_NUMBER, PHONE)["facts"] == "{}"
     offer = sms(demo, "Maybe but tell me more")
     assert offer == demo_sms.HOW
-    assert sms(demo, "Ok", sid="SM1") == demo_sms.JOIN_HINT
+    assert sms(demo, "Ok", sid="SM1") == demo_sms.DEMO_OPTIONS
     assert not sms(demo, "okay")
     assert not demo.tw.messages.create.called
     assert "recorded" in sms(demo, "JOIN", sid="SM2")
@@ -96,7 +96,7 @@ def test_pre_deployment_handoff(env, legacy):
     else:
         c.claim_request_once(f"demo_wrapup:{PHONE}")
     assert sms(env, "Maybe but tell me more") == demo_sms.HOW
-    assert sms(env, "Ok") == demo_sms.JOIN_HINT
+    assert sms(env, "Ok") == demo_sms.DEMO_OPTIONS
     assert not env.tw.messages.create.called
 
 
@@ -157,14 +157,14 @@ def test_combined_request_and_yes(demo):
 @pytest.mark.parametrize("decline", ["no thanks", "not interested", "pass", "thanks"])
 def test_no_waitlist_nudge_after_decline(demo, decline):
     assert not sms(demo, "Ok")
-    assert "JOIN" in sms(demo, "Tell me more")
+    assert "missed calls go" in sms(demo, "Tell me more")
     assert not sms(demo, decline)
     assert not sms(demo, "OK")
     assert not demo.tw.messages.create.called
 
 
 def test_details_opt_out(demo):
-    assert "JOIN" in sms(demo, "How does this work?")
+    assert "missed calls go" in sms(demo, "How does this work?")
     assert "unsubscribed" in sms(demo, "STOP")
     assert not sms(demo, "Okay!")
     assert not demo.tw.messages.create.called
@@ -183,7 +183,7 @@ def test_joined_owner_can_ask_again(demo):
     ("We use an answering service", "It goes to voicemail", "forwarded"),
     ("I need to think about it", "cost", "$397"),
     ("I need to think about it", "setup", "forwarding"),
-    ("Maybe later", "DETAILS", "Reply JOIN"),
+    ("Maybe later", "DETAILS", "missed calls go"),
 ])
 def test_caller_guide_dialogue(demo, objection, followup, expected):
     sms(demo, "Tell me more")
@@ -199,7 +199,7 @@ def test_caller_guide_dialogue(demo, objection, followup, expected):
     ("I need to speak with my partner", "share"),
     ("Are you a real person?", "AI demo"),
     ("Is a robot answering my phone?", "rings first"),
-    ("Just send me some info", "Reply JOIN"),
+    ("Just send me some info", "missed calls go"),
     ("We have a receptionist, not interested", ""),
     ("No thanks, I need to think about it", ""),
     ("I have a receptionist but do I need a card?", "$397"),
@@ -297,7 +297,7 @@ def test_cost_and_coverage_followup(demo, answer):
 ])
 def test_confirming_terms_is_not_negotiation(demo, question):
     sms(demo, "Tell me more")
-    assert sms(demo, question) == demo_sms.OFFER
+    assert sms(demo, question) == demo_sms.TERMS
     assert not demo.tw.messages.create.called
 
 
@@ -311,3 +311,149 @@ def test_value_check_no_gap(demo):
     sms(demo, "We have a receptionist and $397 is too much")
     assert "stick with" in sms(demo, "Never")
     assert not demo.tw.messages.create.called
+
+
+@pytest.mark.parametrize("question", ["HUH", "???", "Wait what?", "What did I join?",
+                                       "Did I get charged?", "I’m confused", "What's next?"])
+def test_waitlist_clarification_stays_private(demo, question):
+    assert PHONE != demo.core.FORWARD_TO
+    assert "missed calls go" in sms(demo, "How does this work")
+    confirmation = sms(demo, "JOIN")
+    alert = demo.tw.messages.create.call_args.kwargs
+    assert alert["to"] == demo.core.FORWARD_TO
+    assert "ColdFront owner alert" in alert["body"] and PHONE in alert["body"]
+    assert "recorded" in confirmation
+    answer = sms(demo, question)
+    assert "waitlist" in answer and "haven't started" in answer
+    for reply in (confirmation, answer):
+        assert all(x not in reply for x in (PHONE, "owner alert", "Verify contact", "http", "No checkout"))
+    assert "already recorded" in sms(demo, "JOIN")
+    assert demo.tw.messages.create.call_count == 1
+
+
+def test_owner_self_test_gets_one_labeled_alert(demo):
+    demo.monkeypatch.setattr(demo.core, "FORWARD_TO", PHONE)
+    demo.monkeypatch.setitem(demo.core.DEFAULT_CLIENT, "forward_to", PHONE)
+    sms(demo, "How does this work")
+    assert "recorded" in sms(demo, "JOIN")
+    assert "waitlist" in sms(demo, "HUH")
+    demo.tw.messages.create.assert_called_once()
+    alert = demo.tw.messages.create.call_args.kwargs
+    assert alert["to"] == PHONE and alert["body"].startswith("ColdFront owner alert")
+
+
+def test_owner_value_path(demo):
+    first = sms(demo, "How does this work?")
+    assert "press 1" in first and "JOIN" not in first
+    assert "leave a message" in sms(demo, "They go to voicemail")
+    assert "per week" in sms(demo, "Most don't leave anything")
+    assert "40 missed calls in four weeks" in sms(demo, "Probably 10")
+    assert "$397" in sms(demo, "Price?")
+    answer = sms(demo, "$500")
+    assert "$1,000" in answer and "before expenses" in answer and "example" in answer
+    lead = sms(demo, "Show me")
+    assert "Fictional lead for Cedar HVAC" in lead and "calls to confirm" in lead
+    assert "JOIN" not in lead and not demo.tw.messages.create.called
+    assert demo_sms.TERMS == sms(demo, "PRICE")
+    assert "recorded" in sms(demo, "JOIN")
+    assert demo.tw.messages.create.call_count == 1
+    assert "$500" not in demo.tw.messages.create.call_args.kwargs["body"]
+
+
+@pytest.mark.parametrize("message", ["PRICE", "I'm ready to sign up", "How do I get started?", "Sign me up"])
+def test_owner_skips_discovery_without_enrollment(demo, message):
+    reply = sms(demo, message)
+    assert "60 days free" in reply and "Card required" in reply and "JOIN" in reply
+    assert "http" not in reply and not demo.tw.messages.create.called
+
+
+@pytest.mark.parametrize("volume,expected", [
+    ("about 8 a week", "32 missed"), ("20 per month", "20 missed in a month"),
+    ("1", "4 missed"), ("10-20", "rough weekly"), ("zero", "covered"),
+    ("not sure", "Fictional lead"), ("skip", "Fictional lead"),
+])
+def test_discovery_handles_units_and_skips(demo, volume, expected):
+    sms(demo, "How does this work")
+    sms(demo, "Voicemail")
+    sms(demo, "Most don't")
+    assert expected in sms(demo, volume)
+    assert not demo.tw.messages.create.called
+
+
+def test_keep_the_roles_separate(demo):
+    sms(demo, "How does this work")
+    sms(demo, "We miss 10 a week")
+    model(demo, issue="AC broke", time="tomorrow")
+    reply = sms(demo, "AC broke, can you come tomorrow?")
+    assert "name" in reply and "confirm availability" in reply and "$" not in reply
+    model(demo, name="Jo")
+    assert "address" in sms(demo, "Jo")
+    model(demo, address="14 Oak St")
+    reply = sms(demo, "14 Oak St")
+    assert "AC broke" in reply and "tomorrow" in reply and "not booked" in reply
+    assert "_sales" not in reply and "10 a week" not in reply
+
+
+def test_decline_beats_discovery(demo):
+    sms(demo, "How does this work")
+    assert not sms(demo, "No thanks, they just hang up")
+    assert not demo.tw.messages.create.called
+
+
+def test_no_estimate_from_profit_or_unknowns(demo):
+    sms(demo, "How does this work")
+    assert "invoice" in sms(demo, "10 per week")
+    assert "invoice total" in sms(demo, "$250 after costs")
+    assert "Fictional lead" in sms(demo, "rather not")
+    assert not demo.tw.messages.create.called
+
+
+def test_new_call_forgets_sales_numbers(demo):
+    sms(demo, "How does this work")
+    sms(demo, "10 per week")
+    start(demo, "CA-next")
+    row = sms_queue.current(demo.core, demo.core.TWILIO_NUMBER, PHONE)
+    assert row["facts"] == "{}" and row["phase"] == "intake"
+    model(demo, issue="no heat")
+    assert "name" in sms(demo, "no heat")
+
+
+def test_discovery_stop_does_not_offer_or_alert(demo):
+    sms(demo, "How does this work")
+    sms(demo, "voicemail")
+    assert "unsubscribed" in sms(demo, "STOP")
+    assert not sms(demo, "SAMPLE")
+    assert not sms(demo, "JOIN")
+    assert not demo.tw.messages.create.called
+
+
+@pytest.mark.parametrize("body", ["10 a week, $500", "We miss 10 a week and $500 per job",
+                                  "10 per week at $500", "8 monthly, our average invoice is $500"])
+def test_owners_volunteer_numbers_together(demo, body):
+    sms(demo, "Tell me more")
+    reply = sms(demo, body)
+    assert "$1,000" in reply and "gross revenue" in reply and "SAMPLE" in reply
+    assert not demo.tw.messages.create.called
+
+
+def test_no_assumed_period(demo):
+    sms(demo, "How does this work?")
+    answer = sms(demo, "We miss 10 calls")
+    assert "per week?" in answer and "40" not in answer
+
+
+@pytest.mark.parametrize("message", ["PRICE", "SAMPLE", "JOIN", "How does this work?"])
+def test_sales_shortcuts_never_sell_on_client_numbers(demo, message):
+    line = "+15550000777"
+    demo.core.upsert_client(line, "Client Shop", "HVAC", "+15550000888")
+    model(demo, intent="owner_details")
+    answer = sms(demo, message, to=line)
+    assert all(word not in answer for word in ("ColdFront", "$397", "waitlist", "Fictional lead", "missed calls go"))
+    assert not demo.tw.messages.create.called
+
+
+def test_jumping_to_join_still_requires_no_survey(demo):
+    assert "recorded" in sms(demo, "JOIN")
+    assert "JOIN" not in sms(demo, "SAMPLE")
+    assert "already recorded" in sms(demo, "JOIN")
+    assert demo.tw.messages.create.call_count == 1

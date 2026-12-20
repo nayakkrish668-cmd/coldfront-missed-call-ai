@@ -19,9 +19,14 @@ OFFER = ("The first 5 Founding Shops get 60 days free from go-live. Card require
          "$0 today, no setup fee. Then $397/month unless you cancel before day 60.")
 EXPLANATION = ("You keep your number. When you miss a call, the caller can press 1 for a text. "
                "We collect the job details and text your team.")
-HOW = EXPLANATION + " Reply JOIN for the waitlist."
-JOIN_HINT = "Want Krish to follow up? Reply JOIN for the waitlist. No payment needed."
-CHECKOUT = "Checkout isn't open right now. Would you like Krish to follow up about the waitlist?"
+HOW = EXPLANATION + " Where do missed calls go now?"
+DEMO_OPTIONS = "Text SAMPLE to see the lead your team gets, or PRICE for the terms."
+CHECKOUT = "Checkout isn't open right now. Reply JOIN to request a spot on the waitlist. No payment needed."
+TERMS = OFFER + " Reply JOIN for the waitlist."
+SAMPLE = ("Fictional lead for {shop}\nSam Rivera | AC blowing warm air | 14 Oak St | "
+          "Tomorrow morning requested. Your team calls to confirm.")
+VOLUME = "Roughly how many calls do you miss per week? An estimate is fine, or text SAMPLE to skip."
+TICKET = "What's a typical repair invoice before expenses? Text SAMPLE to skip."
 EXTRACT = {
     "name": "extract_request",
     "description": "Copy only facts explicitly supplied in this message. Omit missing fields.",
@@ -246,8 +251,87 @@ def owner_answer(text, phase):
         return OFFER
     if has(r"tell me more|how does (?:it|this|coldfront) work|more info|what do you do"):
         return HOW
-    if has(r"^(?:show (?:me )?(?:a )?)?(?:sample|example|quick demo)$"):
-        return "Fictional sample: Sam, AC stopped, tomorrow after 4 requested, address by phone. No booking."
+    return None
+
+
+# Keep only structured owner answers inside the existing line/caller session.
+# Never forward these fields in an HVAC summary or use them to trigger outreach.
+SALES_STEPS = {"details", "voicemail", "volume", "ticket", "value", "sample"}
+SAMPLE_REQUEST = (r"(?:please )?(?:(?:show|send|give) (?:me |us )?)?(?:an? )?"
+                  r"(?:(?:sample|example)(?: (?:lead|summary|text))?|quick demo|what (?:i|we) get|show me)")
+COUNT = (r"(?:(?:we miss|we get|probably|about|around|roughly|maybe|like) )*"
+         r"(\d{1,4})(?: missed)?(?: calls?)?(?: (?:a |per |each )?(week|month|weekly|monthly))?")
+INVOICE = (r"(?:(?:about|around|roughly|probably|usually|our average is|it.s) )*"
+           r"\$?(\d{1,5}|\d{1,2},\d{3})(?:\.00)?(?: dollars| per job| a job| on average)?")
+SKIP = {"skip", "rather not", "i'd rather not", "not sure", "idk", "i don't know", "no idea"}
+
+
+def discovery(text, phase, facts, shop):
+    """Optional demo steps only. Return (body, phase) or defer to normal routing."""
+    sample = SAMPLE.format(shop=shop) + " Text PRICE for terms."
+    if re.fullmatch(SAMPLE_REQUEST, text) or text == "what would that look like":
+        return sample, "sample"
+    if phase not in SALES_STEPS:
+        return None
+    if text in SKIP | {"skip it"} and phase in {"volume", "ticket", "voicemail"}:
+        return sample, "sample"
+    if text in {"huh", "what", "what do you mean", "i'm confused"}:
+        return DEMO_OPTIONS, "owner"
+    if phase == "sample" and text in {"interested", "i'm interested", "terms", "what next", "what's next"}:
+        return TERMS, "offer"
+    if phase == "value" and text in {"ok", "okay", "sure", "please", "go ahead", "let's see it"}:
+        return sample, "sample"
+    if phase in {"details", "voicemail", "volume", "ticket"}:
+        # Owners often volunteer a count and an invoice in a single text.
+        pair = re.fullmatch(r"(.+?)\s*(?:,| and | at )\s*(?:our average (?:ticket|invoice) is )?(\$[\d,]+(?:\.00)?(?: per job)?)", text)
+        if pair and re.fullmatch(INVOICE, pair[2]):
+            count = re.fullmatch(COUNT, pair[1])
+            if count and count[2] and int(count[1]) > 0:
+                discovery(pair[1], "volume", facts, shop)
+                return discovery(pair[2], "ticket", facts, shop)
+    if phase in {"details", "voicemail", "volume"}:
+        if re.match(r"^(what|how|if|when|can|does|do|will|why|is|would)\b", text):
+            return None
+        if re.fullmatch(r"(?:we )?(?:miss )?(?:none|zero|0|never|all covered|no calls|no missed calls|answer every call)", text):
+            return COVERED, "owner"
+        count = re.fullmatch(COUNT, text)
+        if count and not count[2] and phase != "volume" and "miss" in text:
+            return "How many missed calls is that per week? Text SAMPLE to skip.", "volume"
+        if count and (phase == "volume" or count[2]):
+            n = int(count[1])
+            if not n:
+                return COVERED, "owner"
+            monthly = (count[2] or "").startswith("month")
+            period = "month" if monthly else "week"
+            facts["_sales"] = {"missed": n, "period": period}
+            context = (f"About {n} missed in a month." if monthly else
+                       f"At {n} a week, that's about {4*n} missed calls in four weeks.")
+            return f"{context} {TICKET}", "ticket"
+        if re.fullmatch(r"(?:(?:they|calls|it) )?(?:(?:go|goes|straight|to|our|my|the|mostly|right|into) )*(?:voicemail|voice mail|an answering machine)", text):
+            return "Do most callers leave a message or hang up without leaving one?", "voicemail"
+        if re.fullmatch(r"(?:(?:they|most|people|callers|most of them|most people|just|usually|mostly) )*"
+                        r"(?:hang up|hangs up|leave nothing|no message|no voicemail|don't leave (?:a message|anything)|"
+                        r"nobody leaves (?:a message|anything)|go unanswered|we lose them|after hours only)", text) or (
+                phase == "voicemail" and text in {"most don't", "most don't leave anything", "rarely", "hardly any", "very few", "not many"}):
+            return VOLUME, "volume"
+        if phase == "voicemail" and text in {"most do", "they leave a message", "most leave a message", "they do"}:
+            return "If you return those calls and reach everyone, you may be covered. Text SAMPLE to compare.", "owner"
+        if phase == "volume" and re.fullmatch(r"\d+\s*(?:-|to)\s*\d+(?: a week)?", text):
+            return "What's one rough weekly number I should use? Text SAMPLE to skip.", "volume"
+    if phase == "ticket" and "_sales" in facts:
+        match = re.fullmatch(INVOICE, text)
+        if match:
+            amount = int(match[1].replace(",", ""))
+            if amount == 0:
+                return sample, "sample"
+            sales = facts["_sales"]
+            sales["invoice"] = amount
+            jobs = min(2, sales["missed"])
+            label = "one extra job" if jobs == 1 else "two extra jobs"
+            return (f"At ${amount:,} per repair, {label} would mean ${amount*jobs:,} in gross revenue "
+                    "before expenses. That's an example, not a forecast. Text SAMPLE to see a lead."), "value"
+        if re.search(r"\d", text) and re.search(r"profit|margin|net|after (?:expenses|costs)", text):
+            return "That's after costs. What's the invoice total before expenses? Or text SAMPLE to skip.", "ticket"
     return None
 
 
@@ -277,6 +361,10 @@ def handle(core, client, caller, body, demo=False, legacy=False):
     def explain():
         if phase in {"joined", "contact", "closed"}:
             return finish(EXPLANATION)
+        if phase == "ticket":
+            return finish(EXPLANATION + " " + TICKET)
+        if phase == "volume":
+            return finish(EXPLANATION + " " + VOLUME)
         return finish(HOW, "details")
 
     person_text = re.sub(PARTNER_PATTERN, "", text) if demo else text
@@ -287,18 +375,37 @@ def handle(core, client, caller, body, demo=False, legacy=False):
                 return finish("I've noted your request for no calls.", "closed",
                               "withdrawn", "Cancel prior follow-up. Do not call.")
             return finish("Understood. No call requested.", "closed")
+        if phase == "joined" and (
+            text in {"huh", "what", "wait what", "i'm confused", "im confused", "what now",
+                     "what happened", "what does that mean", "what do you mean", "what did i join",
+                     "what waitlist", "what's next", "whats next", "what did i sign up for",
+                     "did i get charged", "did you charge me", "am i signed up"}
+            or (not text and "?" in body)
+        ):
+            return finish("JOIN added your request to the ColdFront waitlist. You haven't started a subscription or been charged. What would you like to know?")
         if phase == "joined" and (text == "join" or "waitlist" in text and "?" not in body):
             return finish("Your waitlist request is already recorded. No payment was taken.")
         if re.fullmatch(r"(?:please )?(?:join|(?:add|put|sign) me (?:up )?(?:on|to|for) (?:the |your )?waitlist)(?: please|[.,] krish can call this number)?", text):
             facts.clear()
             channel = "Call requested" if "call this number" in text else "Verify contact permission"
-            return finish("Your waitlist request is recorded for Krish. No payment was taken.",
+            return finish("Your ColdFront waitlist request is recorded for Krish. No subscription started and no payment was taken.",
                           "joined", "waitlist", f"{shop} | {channel} | No checkout")
         if has(r"\b(?:resume|restart) (?:the )?demo\b"):
+            facts.pop("_sales", None)
             return finish(QUESTIONS[next((k for k in QUESTIONS if k not in facts), "issue")], "intake")
+        # A direct request takes precedence over discovery. Never treat interest as permission.
+        if phase not in {"joined", "contact", "closed"}:
+            if text in {"price", "pricing", "how much is coldfront", "i'm ready", "i'm ready to sign up",
+                        "how do i get started", "i want to sign up", "sign me up", "i'm interested", "offer"}:
+                return finish(TERMS, phase if phase in {"volume", "ticket", "voicemail"} else "offer")
+            step = discovery(text, phase, facts, shop)
+            if step:
+                return finish(*step)
+        elif re.fullmatch(SAMPLE_REQUEST, text):
+            return finish(SAMPLE.format(shop=shop))
         # Only clarify once, immediately after explaining the service.
         if phase == "details" and text in {"ok", "okay"}:
-            return finish(JOIN_HINT, "owner")
+            return finish(DEMO_OPTIONS, "owner")
         answer = owner_answer(text, phase)
         next_phase = {COVERAGE: "coverage", THINK: "considering", MARKETING: "marketing",
                       GAP: "provider", SETUP: "provider", VALUE_CHECK: "value_check"}
@@ -312,6 +419,8 @@ def handle(core, client, caller, body, demo=False, legacy=False):
             return finish("I've recorded your request for Krish.", "contact", "owner inquiry",
                           f"{shop} | Verify channel before follow-up")
         if answer is not None:
+            if answer == OFFER and phase in SALES_STEPS:
+                return finish(TERMS, phase)
             if answer == HOW:
                 return explain()
             if phase in {"joined", "closed", "contact"}:
@@ -322,6 +431,8 @@ def handle(core, client, caller, body, demo=False, legacy=False):
         if demo:
             sample = f"Sample for {shop}: {summary(facts)}. {note}"
             facts.clear()
+            if kind == "lead":
+                sample += " This is what your team receives. Text PRICE for terms."
             return finish(sample, "summary")
         facts["_kind"] = kind
         channel = "Text only. Do not call." if facts.get("text_only") else "Use permitted channel"
@@ -391,13 +502,20 @@ def handle(core, client, caller, body, demo=False, legacy=False):
     intent = updates.pop("_intent", "")
     if demo:
         answers = {
-            "owner_price": OFFER, "owner_details": HOW,
+            "owner_price": OFFER if phase in {"joined", "contact", "closed"} else TERMS, "owner_details": HOW,
             "owner_scheduling": "Your team confirms visits. We only collect requested times.",
             "owner_objection": "Which part concerns you most?",
             "decline": "", "ambiguous": "Do you mean ColdFront or the HVAC service?",
         }
         if intent in answers:
-            return explain() if intent == "owner_details" else finish(answers[intent], "owner")
+            if intent == "owner_details":
+                return explain()
+            preserve = phase in {"joined", "contact", "closed"} or (intent == "owner_price" and phase in SALES_STEPS)
+            return finish(answers[intent], phase if preserve else "owner")
+        if phase in SALES_STEPS and updates.get("issue"):
+            # An owner may start acting as a homeowner after seeing the explanation.
+            facts.pop("_sales", None)
+            phase = "intake"
         if phase not in {"intake", "callback_offer"}:
             return finish("I don't have that detail. Would you like Krish to follow up?")
     if intent == "decline":
@@ -451,6 +569,10 @@ def handle(core, client, caller, body, demo=False, legacy=False):
     missing = next((k for k in QUESTIONS if k not in facts), None)
     if missing:
         prefix = "The shop will confirm availability. " if "time" in updates else ""
+        if "issue" in updates and missing == "name" and not prefix:
+            prefix = "Thanks for letting us know. "
+        if missing == "time" and not facts.get("_clarified"):
+            prefix = "I've got the issue and address. "
         question = QUESTIONS[missing]
         if demo and missing == "address":
             question += " Use fictional details."

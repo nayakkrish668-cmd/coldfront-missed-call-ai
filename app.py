@@ -4212,5 +4212,10 @@ automations.init(sys.modules[__name__])
 automations.register_routes(app)
 
 
+# Independent estimate preview. No access to SMS, records, scheduling or checkout.
+if ANTHROPIC_API_KEY and os.path.isdir("/var/data"):
+    from estimate_demo.release import attach as attach_estimate_preview
+    app.wsgi_app = attach_estimate_preview(app.wsgi_app, ANTHROPIC_API_KEY)
+
 if __name__ == "__main__":
     app.run(debug=True, port=int(os.environ.get("PORT", 5000)))

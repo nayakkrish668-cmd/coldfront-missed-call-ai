@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<script>
+(() => {
+'use strict';
+const raw=location.hash.slice(1);
+if(location.hash) history.replaceState(null,'',location.pathname+location.search);
+const invite=/^[A-Za-z0-9_-]{43}$/.test(raw) && /^https?:$/.test(location.protocol) ? raw : '';
+document.addEventListener('DOMContentLoaded',()=>{
+const $ = id => document.getElementById(id);
+const thread = $('thread'), input = $('message');
+const request = {
+  mode:'same-origin', credentials:'omit', cache:'no-store', redirect:'error', referrerPolicy:'no-referrer',
+  headers:{'X-ColdFront-Demo':'1','X-ColdFront-Invite':invite}
+};
+let ready=false, pending=null, historyPairs=[], stopped=false, remaining=null;
+function updateBalance(data){
+  if (!Number.isInteger(data?.remaining) || data.remaining<0 || data.remaining>8) return false;
+  remaining=Math.min(remaining ?? 8,data.remaining);
+  return true;
+}
+function renderControls(){
+  const exhausted=remaining===0;
+  const end=stopped || exhausted;
+  $('composer').hidden=end || !invite;
+  $('finished').hidden=!end;
+  $('restart').hidden=exhausted;
+  $('reset').disabled=!invite;
+  $('reason').textContent=exhausted ? 'You’ve used all eight messages on this invitation.' :
+    stopped ? 'This chat is closed. You can start another fictional conversation.' : '';
+  if(exhausted){
+    $('status').textContent='Invite complete';
+    $('status').className='status';
+    $('offline').hidden=document.body.classList.contains('locked')?false:true;
+  }
+  input.disabled=!ready || end || !!pending;
+  $('send').disabled=input.disabled || !input.value.trim() || input.value.length>500;
+  $('sendText').textContent=pending ? 'Waiting' : $('error').hidden ? 'Send' : 'Retry';
+  const balance=remaining===null?'':remaining+(remaining===1?' message left':' messages left');
+  $('count').textContent=balance;
+  $('privacy').textContent=input.value ? input.value.length+' / 500 characters' : 'Fictional details only';
+  const continuing=!!thread.querySelector('.assistant');
+  $('who').textContent=continuing?'Your follow-up':'You’re the homeowner';
+  input.placeholder=continuing?'Reply or ask another question…':'Type a question in your own words…';
+}
+function reset(){
+  // Let an in-flight request finish accounting for the invitation. Never reinsert cleared replies.
+  if(pending) pending.discard=true;
+  historyPairs=[];
+  stopped=false;
+  input.value='';
+  $('error').hidden=true;
+  thread.replaceChildren($('empty').content.cloneNode(true));
+  $('latest').hidden=true;
+  renderControls();
+}
+function showLatestControl(){
+  $('latest').hidden=!thread.querySelector('.assistant') ||
+    thread.scrollHeight-thread.clientHeight-thread.scrollTop<16;
+}
+function revealChat(){
+  // The first reply expands the thread. Keep both the reply and input in reach.
+  const chat=$('conversation');
+  const box=chat.getBoundingClientRect();
+  const visible=window.visualViewport?.height ?? window.innerHeight;
+  if(box.bottom>visible || box.top<0) chat.scrollIntoView({block:'end',behavior:'instant'});
+  showLatestControl();
+}
+thread.addEventListener('scroll',showLatestControl,{passive:true});
+window.addEventListener('resize',showLatestControl);
+$('latest').addEventListener('click',()=>{
+  thread.scrollTop=thread.scrollHeight;
+  thread.focus({preventScroll:true});
+  revealChat();
+});
+function node(tag, cls, text){
+  const el=document.createElement(tag);
+  el.className=cls;
+  el.textContent=text;
+  return el;
+}
+function message(role, text, status='', action=''){
+  const wrap = node('li','turn '+role,'');
+  if(text){
+    wrap.append(node('div','speaker',role==='user' ? 'You · Homeowner' : status==='draft' ? 'Shop · AI draft' : 'AI draft · Held for review'), node('div','bubble',text));
+  }
+  if(action || status==='hold' || status==='stop'){
+    const note=node('div','advice','');
+    note.append(node('div','speaker',status==='draft' ? 'Office review' : status==='stop' ? 'Follow-up stopped' : 'Staff review needed'),node('p','',action||'Leave this with a person to review.'));
+    wrap.append(note);
+  }
+  thread.append(wrap);
+  thread.scrollTop=thread.scrollHeight;
+  if(role==='assistant'){
+    // A long staff note must not hide the beginning of the actual reply.
+    const inset=wrap.getBoundingClientRect().top-thread.getBoundingClientRect().top;
+    if(inset<8) thread.scrollTop+=inset-8;
+  }
+  return wrap;
+}
+async function checkStatus(){
+  if(!invite){
+    $('status').textContent='Invite required';
+    $('status').className='status warn';
+    $('detail').textContent='Invitation required. Open the full invitation link to try the demo.';
+    $('offline').hidden=false;
+    $('check').hidden=true;
+    return;
+  }
+  $('check').disabled=true;
+  $('status').textContent='Checking invite';
+  $('status').className='status';
+  ready=false;
+  renderControls();
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),10000);
+  try {
+    const response=await fetch('status',{...request,signal:controller.signal});
+    const data=await response.json();
+    const known=updateBalance(data);
+    ready=response.ok && data.ready===true && known && remaining>0;
+    if(ready) document.body.classList.remove('locked');
+    $('model').textContent=typeof data.model==='string' ? data.model : '';
+    $('detail').textContent=data.error || data.detail || 'This invitation is unavailable. Check your original invitation link.';
+  } catch {
+    $('detail').textContent='Couldn’t check this invitation. Please try again.';
+  } finally {
+    clearTimeout(timeout);
+    $('status').className='status '+(ready?'ready':'warn');
+    $('status').textContent=ready?'Demo ready':'Demo unavailable';
+    $('offline').hidden=ready;
+    $('check').disabled=false;
+    renderControls();
+  }
+}
+async function send(){
+  const text=input.value.trim();
+  if(!invite || !ready || pending || stopped || !remaining || !text || input.value.length>500) return;
+  const labor=document.querySelector('input[name="labor"]:checked').value;
+  const messages=[...historyPairs,{role:'user',content:text}];
+  const controller=new AbortController();
+  const job=pending={discard:false};
+  let known=false;
+  const timeout=setTimeout(()=>controller.abort(),90000);
+  input.value='';
+  $('error').hidden=true;
+  thread.querySelector('.empty')?.remove();
+  const user=message('user',text);
+  const wait=node('li','pending','Drafting a reply…');
+  thread.append(wait);
+  thread.scrollTop=thread.scrollHeight;
+  renderControls();
+  revealChat();
+  try {
+    const response=await fetch('chat',{...request,method:'POST',headers:{...request.headers,'Content-Type':'application/json'},signal:controller.signal,body:JSON.stringify({labor,messages})});
+    const data=await response.json();
+    known=updateBalance(data);
+    if(job.discard) return;
+    if(!response.ok || data.error || !['draft','hold','stop'].includes(data.status) || typeof data.reply!=='string' || typeof data.action!=='string' || (data.status==='draft'&&!data.reply.trim())){
+      const issue=new Error();
+      issue.explanation=typeof data.error==='string' ? data.error : '';
+      throw issue;
+    }
+    wait.remove();
+    const reply=data.reply.trim();
+    if(reply) historyPairs=[...messages,{role:'assistant',content:reply}];
+    stopped=data.status==='stop';
+    if(typeof data.model==='string' && data.model) $('model').textContent=data.model;
+    message('assistant',reply,data.status,data.action.trim());
+  } catch (error) {
+    if(job.discard) return;
+    user.remove();
+    wait.remove();
+    if(!thread.children.length) thread.append($('empty').content.cloneNode(true));
+    input.value=text;
+    const reason=error?.explanation || (controller.signal.aborted ? 'The reply took too long.' : 'The demo couldn’t return a reply.');
+    $('error').textContent=reason+(remaining ? ' You can edit and retry. Each new submission uses a message.' : '');
+    $('error').hidden=false;
+  } finally {
+    clearTimeout(timeout);
+    pending=null;
+    if(!known) await checkStatus();
+    renderControls();
+    if(!job.discard) revealChat();
+    if(!job.discard && !input.disabled && matchMedia('(pointer:fine)').matches) input.focus({preventScroll:true});
+  }
+}
+$('check').addEventListener('click',checkStatus);
+$('send').addEventListener('click',send);
+$('reset').addEventListener('click',reset);
+$('restart').addEventListener('click',reset);
+$('labor').addEventListener('change',reset);
+input.addEventListener('input',renderControls);
+input.addEventListener('keydown',e=>{
+  if(e.key==='Enter' && !e.shiftKey && !e.isComposing){
+    e.preventDefault();
+    send();
+  }
+});
+reset();
+checkStatus();
+},{once:true});
+})();
+</script>
+<title>Heat pump estimate · ColdFront Studio</title>
+<style>
+:root{color-scheme:dark;--ink:#f4f4f5;--dim:#b3b4ba;--line:#353537;--card:#19191b;--mint:#97ebd5;--warn:#ffcf8b;--space:22px}
+*{box-sizing:border-box}body,p,h1,h2,ol,fieldset{margin:0}body{background:#0e0e10;color:var(--ink);font:16px/1.48 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+main,header{width:min(1080px,92%);margin:auto}svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+button,textarea{font:inherit;color:inherit}button{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:1px solid #404043;border-radius:9px;background:#252527;padding:8px 13px;cursor:pointer;font-size:14px;font-weight:550}button:hover:not(:disabled){background:#353538}button:disabled{cursor:default;color:#919197;background:#2b2b2f;border-color:#36363a}
+:focus-visible,.option input:focus-visible+span{outline:2px solid var(--mint);outline-offset:3px}[hidden]{display:none!important}
+header,.row,.brand,.sub,.meta,.status{display:flex;align-items:center;gap:9px}header,.row,.meta{justify-content:space-between}
+header{height:72px;border-bottom:1px solid #29292c}.brand{font-weight:740;font-size:20px;letter-spacing:-.55px}.brand span{font-weight:400;color:#c2c3c9;margin-left:-4px}.brand svg{width:29px;height:29px;color:var(--mint);stroke-width:2.5}
+.status,.fine,footer,.meta{font-size:13px;color:var(--dim)}.status:before{content:"";width:7px;height:7px;border-radius:100%;background:currentColor}.ready{color:var(--mint)}.warn{color:var(--warn)}
+.intro{padding:29px 0 24px}h1{font-size:clamp(29px,4vw,42px);line-height:1.15;font-weight:680;letter-spacing:-.045em;margin-bottom:7px}.intro p{color:var(--dim)}
+.grid{display:grid;grid-template-columns: minmax(0,.83fr) minmax(0,1.42fr);align-items:start;gap:18px}.box{background:var(--card);border:1px solid var(--line);border-radius:17px;min-width:0}.quote{padding:var(--space)}.kicker,.speaker{font-weight:650;font-size:11px;text-transform:uppercase;letter-spacing:1.3px}.kicker{color:var(--mint)}.quote h2{margin:14px 0 1px;font-size:18px;letter-spacing:-.4px}.price{font-size:34px;letter-spacing:-1px;font-weight:640;font-variant-numeric:tabular-nums}
+.terms{font-size:14px;display:grid;gap:9px;margin:13px 0 20px}.sub{align-items:start}.sub svg{color:var(--mint);margin-top:2px}.terms span{color:#dadade}
+fieldset{padding:17px 0 0;border:none;border-top:1px solid var(--line);min-width:0}legend{float:left;padding:0;font-size:15px;font-weight:600}.options{clear:both;display:grid;grid-template-columns:repeat(3,1fr);gap:6px;padding:10px 0}
+.option{position:relative;cursor:pointer}.option input{position:absolute;opacity:0;inset:0;cursor:pointer;width:100%;height:100%;margin:0}.option span{display:block;text-align:center;border:1px solid #434347;border-radius:9px;padding:11px 1px;font-size:14px;font-weight:550;background:#252527}.option:hover span{background:#303035}.option input:checked+span{background:#1c3530;border-color:#66bda9;color:#b1f8e7}
+.quote .fine{line-height:1.5}.quote .bottom{margin-top:18px;border-top:1px solid var(--line);padding-top:15px}.chatHead{padding:15px var(--space);border-bottom:1px solid var(--line)}.chatHead h2{font-size:17px;letter-spacing:-.25px}.chatHead svg{width:15px;height:15px}#reset{font-size:13px;padding:7px 10px}
+#thread{padding:var(--space);height:clamp(245px,37vh,490px);list-style:none;overflow:auto;scrollbar-color:#56565a transparent;overscroll-behavior:contain}
+.empty{height:100%;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:14px;text-align:center;color:var(--dim);padding:0 12px}.empty svg{height:40px;width:40px;stroke-width:1.3;color:var(--mint)}.empty p{max-width:270px}
+.turn+.turn{margin-top:22px}.speaker{color:var(--dim);font-size:10px;margin:0 0 6px;letter-spacing:1px}.user{text-align:right}.bubble,.advice,.notice,#detail,#model{white-space:pre-wrap;overflow-wrap:anywhere}.bubble{background:#2a2a2e;border-radius:13px 13px 13px 3px;padding:11px 14px;max-width:92%;width:fit-content;text-align:left;font-size:15px}.user .bubble{margin-left:auto;background:#1c3933;color:#d0fff3;border-radius:13px 13px 3px 13px}
+.advice{font-size:14px;margin-top:10px;border-left:2px solid #7c6b50;padding-left:11px;color:#d0d0d5}.advice .speaker{color:var(--warn);margin-bottom:2px}.pending{font-size:14px;color:var(--mint);margin-top:20px}.pending:before{content:"";display:inline-block;width:12px;height:12px;border-radius:100%;border:2px solid #437e71;border-top-color:var(--mint);vertical-align:-3px;margin-right:8px;animation:spin .9s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.pending:before{animation:none}}
+.compose{padding:0 var(--space) 17px}.meta{margin-bottom:7px;flex-wrap:wrap;gap:4px}.meta label{font-weight:550;color:#e2e2e4;font-size:14px}.write{border-radius:12px;background:#111113;border:1px solid #48484e;padding:12px}.write:focus-within{border-color:var(--mint)}textarea{display:block;width:100%;background:none;border:0;outline:none!important;resize:vertical;min-height:49px;max-height:165px;line-height:1.35;padding:0}textarea::placeholder{color:#95959c}.write .row{margin-top:7px}.send{min-width:95px;padding:9px 15px}.send:not(:disabled){background:var(--mint);color:#102923;border-color:var(--mint);font-weight:650}.send:hover:not(:disabled){background:#b7f3e5}.notice{font-size:14px;line-height:1.45;color:var(--warn);padding:11px 13px;background:#2a241e;border:1px solid #554736;border-radius:10px;margin-bottom:12px}.notice button{margin:8px 0 0}.small{font-size:12px;color:var(--dim)}#finished{color:var(--dim);padding-top:15px;border-top:1px solid var(--line)}#finished p{margin-bottom:10px}footer{padding:19px 1px 30px;align-items:start!important;flex-wrap:wrap}#model{font-size:12px}
+@media(max-width:860px){.grid{grid-template-columns:minmax(300px,.88fr) minmax(0,1.35fr);gap:12px}:root{--space:16px}.option span{font-size:13px}}
+@media(max-width:740px){main,header{width:min(94%,560px)}header{height:55px}.brand{font-size:17px}.brand svg{width:23px;height:23px}.status{font-size:12px}.intro{padding:18px 1px 15px}.intro p{font-size:14px}.grid{grid-template-columns:1fr;gap:12px}.box{border-radius:14px}.summary{display:flex;align-items:center;justify-content:space-between;gap:6px}.quote h2{font-size:16px;margin:0}.price{font-size:21px}.terms{gap:4px;font-size:13px;margin:6px 0 11px}.terms svg{width:15px;height:15px}.quote .bottom{border:none;padding:0;margin:5px 0 0}.quote .fine{font-size:12px}.quote .kicker{font-size:10px}.quote{padding-block:13px}fieldset{padding-top:10px}legend{font-size:14px}.options{padding:7px 0}.option span{padding:10px 1px}.chatHead{padding-block:10px}.chatHead h2{font-size:16px}#thread{height:clamp(205px,38svh,380px)}#thread:has(.empty){height:130px}.empty{gap:7px;font-size:14px}.empty svg{width:30px;height:30px}.meta,.small{font-size:12px}.bubble{max-width:96%}.send{min-height:43px}footer{padding:14px 0 22px}.write{padding:10px}}
+@media(max-width:365px){:root{--space:12px}.brand span{display:none}.small{font-size:11px}h1{font-size:26px}.meta label{font-size:13px}.option span{font-size:12px}}
+#disclosure{font-size:13px;color:#c8c8ce;line-height:1.45;margin-bottom:14px}#disclosure strong{color:var(--ink);font-weight:620}
+#thread:has(.empty){height:clamp(170px,25vh,310px)}
+#status{text-align:right}#check{min-height:40px}#count{font-variant-numeric:tabular-nums}
+@media(max-width:740px){
+  header{height:46px}.intro{padding:14px 0 12px}.intro h1{margin:0;font-size:25px}.intro p,.quote .bottom,.empty svg{display:none}
+  .quote{padding:11px var(--space)}.terms{margin:3px 0 9px;gap:3px;line-height:1.35}.quote .kicker{letter-spacing:1px}
+  fieldset{padding-top:8px}.options{padding:5px 0}.option span{padding:10px 0}.grid{gap:10px}
+  .chatHead{padding:7px var(--space)}#reset{min-height:37px}.empty{padding:0;text-align:left;align-items:start;font-size:14px}.empty p{max-width:none}
+  #thread:has(.empty){height:auto;padding-block:11px}#thread{height:clamp(190px,32svh,350px)}
+  .compose{padding-bottom:13px}#disclosure{margin-bottom:11px;font-size:13px;line-height:1.37}
+  .write{padding:9px}textarea{min-height:44px}.write .row{margin-top:3px}.meta{margin-bottom:4px}
+}
+@media(max-width:740px) and (max-height:710px){
+  #thread:has(.empty){display:none}.compose{padding-top:10px}#disclosure{margin-bottom:8px}
+  .quote{padding-block:8px}.intro{padding-block:10px}.intro h1{font-size:23px}.terms{font-size:12px}
+}
+@media(max-width:400px){.brand span{display:none}.status{font-size:11px}}
+#conversation{scroll-margin-block:8px}#latest{margin-left:auto;color:var(--mint);border-color:#395b52;font-size:13px;padding:7px 10px}#thread{overscroll-behavior:auto}
+@media(max-width:740px){
+  #thread:not(:has(.empty)){height:clamp(245px,43svh,360px)}
+  #latest{min-height:37px}.chatHead{gap:5px}.turn+.turn{margin-top:16px}
+  #who{font-size:13px}.meta{font-size:12px}
+}
+@media(max-width:365px){#reset svg{display:none}#reset,#latest{padding:6px 8px}.chatHead h2{font-size:15px}}
+body.locked .intro,body.locked .quote,body.locked #thread,body.locked .chatHead,body.locked #disclosure,body.locked #composer,body.locked footer,body.locked #finished{display:none}
+body.locked .grid{display:block;max-width:520px;margin:10vh auto}body.locked .compose{padding:20px}
+body.locked .notice{margin:0}
+</style>
+</head>
+<body class="locked">
+<svg style="position:absolute;width:0;height:0" aria-hidden="true"><defs>
+<symbol id="ice" viewBox="0 0 32 32"><path d="M16 2v28M4 9l24 14M4 23 28 9M12 5l4 4 4-4M12 27l4-4 4 4M5 14l5-1-1-5M23 24l-1-5 5-1M5 18l5 1-1 5M23 8l-1 5 5 1"/></symbol>
+<symbol id="tick" viewBox="0 0 24 24"><path d="m5 12 4.5 4.5L19 7"/></symbol>
+<symbol id="chat" viewBox="0 0 24 24"><path d="M8 18H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-6l-5 4zM7 9h10M7 13h5"/></symbol>
+</defs></svg>
+<header><div class="brand"><svg aria-hidden="true"><use href="#ice"/></svg>ColdFront <span>Studio</span></div><div class="status" id="status" role="status">Checking invite</div></header>
+<main>
+<div class="intro"><h1>Ask the HVAC shop</h1><p>Play the homeowner. Ask about the estimate, read the shop’s draft and try a follow-up.</p></div>
+<div class="grid">
+<section class="box quote" aria-label="Sample estimate">
+<div class="kicker">Fictional estimate</div>
+<div class="summary"><h2>Heat pump replacement</h2><div class="price">$9,800</div></div>
+<div class="terms">
+<div class="sub"><svg aria-hidden="true"><use href="#tick"/></svg><span>Old system removal and new thermostat</span></div>
+<div class="sub"><svg aria-hidden="true"><use href="#tick"/></svg><span>Manufacturer parts coverage for 10 years with registration</span></div>
+</div>
+<fieldset id="labor"><legend>Repair labor coverage</legend>
+<div class="options">
+<label class="option"><input type="radio" name="labor" value="included" checked><span>2 years</span></label>
+<label class="option"><input type="radio" name="labor" value="excluded"><span>Excluded</span></label>
+<label class="option"><input type="radio" name="labor" value="unknown"><span>Not listed</span></label>
+</div>
+<p class="fine">Changing coverage starts a new conversation.</p></fieldset>
+<p class="fine bottom">The shop must verify any other terms.</p>
+</section>
+<section id="conversation" class="box" aria-label="Fictional conversation">
+<div class="row chatHead"><h2>Pine Hill HVAC</h2><button id="latest" type="button" aria-label="Jump to latest message" hidden>Latest ↓</button><button id="reset" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 10a8.6 8.6 0 1 1 1.6 7M3.5 4v6h6"/></svg>Reset</button></div>
+<ol id="thread" role="log" aria-label="Message history" tabindex="0" aria-live="polite"></ol>
+<template id="empty"><li class="empty"><svg aria-hidden="true"><use href="#chat"/></svg><p>Try a question about price or warranty. Then push back on the reply.</p></li></template>
+<div class="compose">
+<p id="disclosure"><strong>No real customer details.</strong> Anthropic receives this fictional chat so Claude can draft replies. No calls, bookings or commitments.</p>
+<div class="notice" id="offline" hidden><p id="detail" role="status"></p><button id="check" type="button">Check again</button></div>
+<div class="notice" id="error" role="alert" hidden></div>
+<div id="composer">
+<div class="meta"><label id="who" for="message">You’re the homeowner</label><span id="count">Checking invite</span></div>
+<div class="write"><textarea id="message" rows="2" maxlength="500" autocomplete="off" placeholder="Type a question in your own words…" disabled aria-describedby="disclosure privacy" spellcheck="false"></textarea>
+<div class="row"><span class="small" id="privacy">Fictional details only</span><button id="send" type="button" class="send" disabled><span id="sendText">Send</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button></div></div>
+</div>
+<div id="finished" hidden><p role="status" id="reason"></p><button id="restart" type="button">New conversation</button></div>
+</div>
+</section>
+</div>
+<footer class="row"><p>AI can be wrong. A person must review each draft. Reset clears this chat. Your eight messages are shared across chats. Reopen the invitation link to return.</p><span id="model"></span></footer>
+<noscript>Enable JavaScript to use this demo.</noscript>
+</main>
+</body>
+</html>

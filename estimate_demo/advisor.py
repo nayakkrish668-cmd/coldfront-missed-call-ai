@@ -5,8 +5,45 @@ from . import rules
 def screening_text(s):
     # Avoid treating a spending limit, or declining just financing, as an opt-out.
     s=re.sub(r'\bno more than(?= *[$£€]?\s*\d)', 'at most', s)
+    s=re.sub(r'^no more questions(?=(?: for now)?[.! ]*$)', 'no questions', s)
     s=re.sub(r"\b(?:not interested in|no thanks (?:on|to|for)|no thank you (?:on|to)) (?:the |your )?(?:financing|payment plans?|monthly payments?|a loan)\b", 'skip financing',s)
     return s
+
+def greeting(s):
+    """Recognize only a salutation, never the question following one."""
+    hello = r'(?:h+i+|hello+|hey+|hiya|howdy|good (?:morning|afternoon|evening)|morning|yo)'
+    tail = r"(?:y'all|you there|how are you(?: doing)?|how's it going|[a-z]{2,18})"
+    if not re.fullmatch(hello + r'(?:[!, ]+' + tail + r')?[\s.!?,👋]*', s):
+        return False
+    if re.search(r'\b(?:quote|estimate|price|pricing|cost|cash|expensive|discount|cheaper|payment|install|service|help|yes|no|thanks|ok|wait|ready|call|question|when|why|what|how much|details|appointment|available|confirm|cancel|review|book|schedule|repair|trust)\b',s):
+        return False
+    return rules.topic_for([dict(role='user',content=s)])=='general'
+
+def question(prior):
+    # A statement about a check isn't an offer if the actual question asks for a fact.
+    return re.split(r'[.!?]\s+',prior.rsplit('?',1)[0])[-1].strip() if '?' in prior else ''
+
+def offered_check(q):
+    return (re.search(r"\b(?:would you (?:like|want)|do you want|want (?:me|us|the)|shall (?:we|i)|should (?:we|i|the)|can (?:we|i)|would it help|would a|may i)\b",q)
+            and re.search(r"\b(?:check|verify|ask|confirm|review|compare|comparison|price out|look into|find out|go over|walk you through)\b",q))
+
+def quiet(history):
+    """A natural pause is neither a contact opt-out nor a rejected draft."""
+    s=rules.norm(history[-1]['content'])
+    prior=rules.norm(history[-2]['content']) if len(history)>1 else ''
+    q=question(prior)
+    if '?' in s:
+        return False
+    short=s.strip(' .!,…')
+    if re.fullmatch(r'(?:no(?:pe)?|nah|nothing|none)(?: (?:else|for now|right now|at the moment|at this time))?|no (?:other |more )?questions(?: for now)?',short):
+        if not prior or short.startswith(('no questions','no more questions','no other questions')) or offered_check(q):
+            return True
+        if len(history)>=3 and greeting(rules.norm(history[-3]['content'])) and not re.search(r'\b(?:their|they|other|labor|technician)\b',q):
+            return True
+        return bool(re.search(r"\b(?:any (?:other |more |further )?questions|anything else|anything (?:i|we) can help|what (?:can|could) (?:i|we) help|how can (?:i|we) help|want to (?:proceed|move forward)|ready to (?:sign|book|proceed))\b",q))
+    if re.fullmatch(r'(?:ok(?:ay)?|k|got it|understood|sounds good|cool|alright|all right|great|makes sense|perfect|thanks|thank you|thx|appreciate it|bye|goodbye|👍[🏻-🏿]?)(?:[,! .]+(?:thanks|thank you|thx|appreciate it|got it|bye|👍[🏻-🏿]?))*',short):
+        return not (offered_check(q) and re.match(r'^(?:ok(?:ay)?|sounds good)\b',short))
+    return False
 
 def choice(labor,history):
     s=rules.norm(history[-1]['content'])
@@ -14,12 +51,16 @@ def choice(labor,history):
     context=' '.join(rules.norm(m['content']) for m in history[-7:] if m['role']=='user')
     def has(p):
         return bool(re.search(p,s))
+    if greeting(s):
+        return 'greeting'
     if not has(r"\b(?:haven't|have not|not|never) signed\b") and has(r'\b(?:signed|booked) (?:with (?:you|your)|your|the estimate|the proposal|it)|\balready signed\b'):
         return 'signed'
-    if (has(r"^(?:yes|yeah|yep|sure|please|ok(?:ay)?|sounds good|go ahead|do that|that would help)\b.{0,40}$")
-        and not has(r'\b(?:but|if|unless|only|provided|when|what|why|how|before|except|as long as)\b')
-        and re.search(r'\b(?:check|verify|ask|confirm|review|compare|price out|look into|find out)\b',prior) and '?' in prior):
+    q=question(prior)
+    if (offered_check(q) and re.fullmatch(r"(?:yes|yeah|yep|sure|please|ok(?:ay)?|sounds good|go ahead|do that|that would help)(?:[,! .]+(?:please|go ahead|do that|thanks|thank you))*[!., ]*",s)):
         return 'handoff'
+    if (re.fullmatch(r'(?:yes|yep|yeah|no|nope|nah)[.! ]*',s)
+        and re.search(r'\b(?:their|the other|they)\b',q) and re.search(r'\b(?:labou?r|technician|workmanship)\b',q)):
+        return 'compare_known'
     if has(r"\b(?:i(?:'ll| will)|we(?:'ll| will)) (?:call|text|let you know|reach out|get back)|\bleave it with me\b|\b(?:need|give me|want) (?:a few days|a week|until|till|some time|space)\b") and '?' not in s:
         return 'pause'
     if has(r"\b(?:sign|sold|book|deal|go ahead|go forward|move (?:ahead|forward)|ready|do it|yes|proceed|accept|i.m in|we.re in)\b") and has(r'\b(?:if|unless|provided|as long as|once|only if|on condition|assuming)\b'):
@@ -72,6 +113,9 @@ def choice(labor,history):
 
 def weak(text,labor,history,tag):
     x=rules.norm(text)
+    if tag=='greeting':
+        return (len(x.split())>16 or '?' not in x or not re.match(r'^(?:hi|hey|hello|good (?:morning|afternoon|evening)|howdy)\b',x)
+                or bool(re.search(r'[$\d]|\b(?:price|total|recap|includes?|thermostat|removal|warrant\w*|labou?r|parts|installed|book|sign|schedule|buy|ready|discount|pay|financ\w*)\b',x)))
     q=x.split('?')[0].split('.')[-1] if '?' in x else ''
     # Reject fabricated pressure, empty superlatives, repeated asks and unearned closes.
     if re.search(r"\b(?:act now|today only|only today|last chance|only (?:one|1) (?:spot|slot)|expires? (?:soon|today|tonight)|prices? (?:go|are going) up|most (?:homeowners|customers|people)|best (?:in town|in the business|on the market)|you get what you pay for|you (?:will|won't|can't) regret|trust me|risk.free|no.brainer|limited time|before it's too late|our customers love|lowest price|everyone chooses)\b",x):

@@ -89,7 +89,9 @@ function message(role, text, status='', action=''){
   if(text){
     wrap.append(node('div','speaker',role==='user' ? 'You · Homeowner' : status==='draft' ? 'Shop · AI draft' : 'AI draft · Held for review'), node('div','bubble',text));
   }
-  if(action || status==='hold' || status==='stop'){
+  if(status==='quiet'){
+    wrap.append(node('div','pause','No reply needed. The homeowner can ask another question.'));
+  } else if(action || status==='hold' || status==='stop'){
     const note=node('div','advice','');
     note.append(node('div','speaker',status==='draft' ? 'Office review' : status==='stop' ? 'Follow-up stopped' : 'Staff review needed'),node('p','',action||'Leave this with a person to review.'));
     wrap.append(note);
@@ -142,7 +144,10 @@ async function send(){
   const text=input.value.trim();
   if(!invite || !ready || pending || stopped || !remaining || !text || input.value.length>500) return;
   const labor=document.querySelector('input[name="labor"]:checked').value;
-  const messages=[...historyPairs,{role:'user',content:text}];
+  // A bare acknowledgement after a pause cannot grant permission for an older offer.
+  const paused=thread.lastElementChild?.querySelector('.pause');
+  const restart=paused && /^(?:ok(?:ay)?|sounds good|yes|yeah|yep|sure|go ahead|please|no|nope)\b[.,! ]*(?:please|thanks|thank you)?[.,! ]*$/i.test(text);
+  const messages=[...(restart ? [] : historyPairs),{role:'user',content:text}];
   const controller=new AbortController();
   const job=pending={discard:false};
   let known=false;
@@ -151,17 +156,17 @@ async function send(){
   $('error').hidden=true;
   thread.querySelector('.empty')?.remove();
   const user=message('user',text);
-  const wait=node('li','pending','Drafting a reply…');
+  const wait=node('li','pending','Reading your message…');
   thread.append(wait);
   thread.scrollTop=thread.scrollHeight;
   renderControls();
   revealChat();
   try {
-    const response=await fetch('chat',{...request,method:'POST',headers:{...request.headers,'Content-Type':'application/json'},signal:controller.signal,body:JSON.stringify({labor,messages})});
+    const response=await fetch('chat',{...request,method:'POST',headers:{...request.headers,'Content-Type':'application/json','X-ColdFront-Quiet':'1'},signal:controller.signal,body:JSON.stringify({labor,messages})});
     const data=await response.json();
     known=updateBalance(data);
     if(job.discard) return;
-    if(!response.ok || data.error || !['draft','hold','stop'].includes(data.status) || typeof data.reply!=='string' || typeof data.action!=='string' || (data.status==='draft'&&!data.reply.trim())){
+    if(!response.ok || data.error || !['draft','hold','stop','quiet'].includes(data.status) || typeof data.reply!=='string' || typeof data.action!=='string' || (data.status==='draft'&&!data.reply.trim())){
       const issue=new Error();
       issue.explanation=typeof data.error==='string' ? data.error : '';
       throw issue;
@@ -171,6 +176,7 @@ async function send(){
     if(reply) historyPairs=[...messages,{role:'assistant',content:reply}];
     stopped=data.status==='stop';
     if(typeof data.model==='string' && data.model) $('model').textContent=data.model;
+    if(data.status==='quiet') thread.querySelectorAll('.pause').forEach(note=>note.parentNode.remove());
     message('assistant',reply,data.status,data.action.trim());
   } catch (error) {
     if(job.discard) return;
@@ -232,6 +238,7 @@ fieldset{padding:17px 0 0;border:none;border-top:1px solid var(--line);min-width
 @media(max-width:740px){main,header{width:min(94%,560px)}header{height:55px}.brand{font-size:17px}.brand svg{width:23px;height:23px}.status{font-size:12px}.intro{padding:18px 1px 15px}.intro p{font-size:14px}.grid{grid-template-columns:1fr;gap:12px}.box{border-radius:14px}.summary{display:flex;align-items:center;justify-content:space-between;gap:6px}.quote h2{font-size:16px;margin:0}.price{font-size:21px}.terms{gap:4px;font-size:13px;margin:6px 0 11px}.terms svg{width:15px;height:15px}.quote .bottom{border:none;padding:0;margin:5px 0 0}.quote .fine{font-size:12px}.quote .kicker{font-size:10px}.quote{padding-block:13px}fieldset{padding-top:10px}legend{font-size:14px}.options{padding:7px 0}.option span{padding:10px 1px}.chatHead{padding-block:10px}.chatHead h2{font-size:16px}#thread{height:clamp(205px,38svh,380px)}#thread:has(.empty){height:130px}.empty{gap:7px;font-size:14px}.empty svg{width:30px;height:30px}.meta,.small{font-size:12px}.bubble{max-width:96%}.send{min-height:43px}footer{padding:14px 0 22px}.write{padding:10px}}
 @media(max-width:365px){:root{--space:12px}.brand span{display:none}.small{font-size:11px}h1{font-size:26px}.meta label{font-size:13px}.option span{font-size:12px}}
 #disclosure{font-size:13px;color:#c8c8ce;line-height:1.45;margin-bottom:14px}#disclosure strong{color:var(--ink);font-weight:620}
+.pause{font-size:13px;line-height:1.4;text-align:center;color:var(--dim)}
 #thread:has(.empty){height:clamp(170px,25vh,310px)}
 #status{text-align:right}#check{min-height:40px}#count{font-variant-numeric:tabular-nums}
 @media(max-width:740px){

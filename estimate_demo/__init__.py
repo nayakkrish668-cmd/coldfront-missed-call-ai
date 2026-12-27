@@ -75,7 +75,7 @@ def make_app(origin, filename, post, clock=time.time):
             if not hmac.compare_digest(digest, sha256(invite.encode('ascii')).hexdigest()) or clock()>=expiry:
                 return fail(403,'This invitation is invalid or has expired.')
             if not chat:
-                info = dict(edition='adaptive-1', remaining=TURNS-used, estimated_microdollars=cost, expires=expiry, model='Claude Sonnet 5')
+                info = dict(edition='adaptive-2', remaining=TURNS-used, estimated_microdollars=cost, expires=expiry, model='Claude Sonnet 5')
                 if busy:
                     return fail(409,'Another draft is pending or a check is needed.', **info)
                 if used>=TURNS:
@@ -91,6 +91,9 @@ def make_app(origin, filename, post, clock=time.time):
         pause = provider.review(labor, history)
         if pause:
             result, amount = dict(status=pause[0],action=pause[1],reply=''), 0
+            # Already-open pages know only draft, hold and stop.
+            if pause[0]=='quiet' and e.get('HTTP_X_COLDFRONT_QUIET')!='1':
+                result.update(status='stop', action='No reply needed. You can start another fictional chat.')
         else:
             try:
                 reply, amount = provider.generate(labor, history, post)

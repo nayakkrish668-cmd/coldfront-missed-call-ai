@@ -46,6 +46,8 @@ def review(labor, history):
             # A specific objection or a conditional acceptance is not a refusal.
             if re.search(r"\b(?:already (?:replaced it|had it installed)|(?:signed|booked|went|going|moved forward|working) with (?:another|someone else|a different|the other)|no (?:thanks|thank you)|i(?:'m| am) going to pass|we(?:'ll| will) pass|i(?:'ll| will) pass|no longer interested|do not want (?:this|the) (?:system|job|quote)|decided against it)\b",s):
                 return 'stop','The homeowner chose another provider or declined. End the conversation.'
+    if advisor.quiet(history):
+        return 'quiet','Leave the next move with the homeowner.'
     return None
 
 def coaching(labor, history):
@@ -74,7 +76,10 @@ def checked_terms(text):
     return text
 
 def payload(labor, history):
-    _,instruction,_=coaching(labor,history)
+    tag,instruction,_=coaching(labor,history)
+    if tag=='greeting':
+        # Give the model no prices, old drafts or instructions to sell on a hello.
+        return {'model': MODEL,'system':instruction,'messages':history[-1:],'thinking':{'type':'disabled'}}
     base=SYSTEM.format(labor=rules.LABOR[labor])
     system='\n'.join((base, GUIDE['principles'], instruction,
         'For manufacturer parts always say with registration. Only the current written facts govern. '
@@ -133,6 +138,8 @@ def disallow(msg,labor,history):
     topic=rules.topic_for(history)
     if advisor.weak(msg,labor,history,tag):
         return True
+    if tag=='greeting':
+        return bool(rules.check(msg,labor,history[-1:],'general'))
     # "Yes" to a parts-only question can be correct even when labor is excluded.
     check_msg=msg
     if (labor=='excluded' and re.search(r'\bparts?\b',rules.norm(history[-1]['content']))
@@ -142,7 +149,9 @@ def disallow(msg,labor,history):
     return bool(rules.check(check_msg, labor, history, topic))
 
 def outcome(labor,history,reply):
-    _,_,note=coaching(labor,history)
+    tag,_,note=coaching(labor,history)
     if not reply:
+        if tag in ('general','greeting'):
+            note='No usable reply was generated. Review the homeowner’s last message before responding.'
         return dict(status='hold',reply='',action='Draft withheld. '+note)
     return dict(status='draft', reply=reply, action=note)

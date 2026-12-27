@@ -12,8 +12,8 @@ from . import rules, provider, make_app, respond
 
 ORIGIN = 'https://coldfront-missed-call-ai.onrender.com'
 FILENAME = '/var/data/estimate-invite-1.sqlite3'
-CONFIG_HASH = '7621b571d21e67c72527ca684eb124792b1898331e70259f6ccabb9ba4ebfd06'
-PRIOR_HASH = '41b10cc662202fc0b8dd1ab8be7f24e6e21cb8e4acba475960a1cb10efa1d3de'
+CONFIG_HASH = '787950b222be5f06ff8d8afe160eb1a3e5bded9b49ac29443e39e1e84bfa61c7'
+PRIOR_HASH = '7621b571d21e67c72527ca684eb124792b1898331e70259f6ccabb9ba4ebfd06'
 
 def attach(parent, key, *, filename=FILENAME, origin=ORIGIN, clock=time.time, sender=None):
     """Everything outside the isolated preview stays on Flask's unmodified path."""
@@ -70,7 +70,7 @@ def attach(parent, key, *, filename=FILENAME, origin=ORIGIN, clock=time.time, se
                         return closed(start)
                     db.execute('UPDATE config SET body=? WHERE id=1',(raw,))
                 configured()
-                return respond(start,200,{'ready':True,'edition':'adaptive-1'})
+                return respond(start,200,{'ready':True,'edition':'adaptive-2'})
             return configured()(e,start)
         except Exception:
             return closed(start,503)

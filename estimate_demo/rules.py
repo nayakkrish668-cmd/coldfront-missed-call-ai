@@ -141,7 +141,12 @@ def check(text,labor,history,topic):
     def numbers(t):
         return set(re.findall(r'\b\d+(?:\.\d+)?\b',t.replace(',','')))
     allowed={'9800','10','1','2'}|numbers(' '.join(m['content'] for m in history if m['role']=='user'))
-    if numbers(x)-allowed or '%' in x or re.search(r'(?:price (?:is|of)|can do|offer (?:you )?|can match|can beat|comes to|total is) \$(?!9,?800\b)',x):
+    # A year rendered with digits must refer to the same year the buyer wrote.
+    checked=x
+    for word,digit in (('three','3'),('four','4'),('five','5'),('six','6'),('seven','7'),('eight','8'),('nine','9')):
+        if any(m['role']=='user' and re.search(r'\byear '+word+r'\b',norm(m['content'])) for m in history):
+            checked=re.sub(r'\byear '+digit+r'\b','year '+word,checked)
+    if numbers(checked)-allowed or '%' in x or re.search(r'(?:price (?:is|of)|can do|offer (?:you )?|can match|can beat|comes to|total is) \$(?!9,?800\b)',x):
         return 'Use only the verified figures. Do not invent numbers or offers.'
     # Never infer missing coverage or turn a general term into a promise.
     y=x.replace('ten','10').replace('two','2')

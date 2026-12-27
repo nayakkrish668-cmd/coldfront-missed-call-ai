@@ -40,8 +40,37 @@ def review(labor, history):
                 return 'stop','The homeowner chose another provider or declined. End the conversation.'
     return None
 
+def later_repair(labor,history):
+    return labor=='included' and re.search(r'\b(?:year (?:3|three)|third year|after (?:the )?(?:second|2nd) year)\b',rules.norm(history[-1]['content']))
+
+def quality(labor,history):
+    focus = (' Keep it under 36 words. Skip greetings. If you mention manufacturer parts coverage, '
+             'always include "with registration" next to that coverage. Never guarantee that a specific failure qualifies. '
+             'When comparing quotes, ask about just one unknown difference. Do not repeat every inclusion.')
+    if later_repair(labor,history):
+        focus += (' Focus on the labor expiration. State that the two-year labor term has ended in the requested year. '
+                  'Explain labor may cost extra and the office must verify any bill. Avoid saying the homeowner owes a fee. '
+                  'There is no need to repeat the parts duration or ask a question.')
+    return focus
+
+def checked_terms(text):
+    # Preserve the draft, adding a required qualification only to an unambiguous term.
+    low=rules.norm(text)
+    if re.search(r'\b(?:parts?|compressor)\b', low) and not re.search(r'\bregist(?:er|ered|ration|ering)\b',low):
+        phrase=r'\b(?:10|ten)[ -]year (?:manufacturer(?:’s)? )?parts (?:coverage|warranty)\b'
+        term=re.search(phrase,text,re.I)
+        if term:
+            before=rules.norm(text[:term.start()])
+            if re.search(r'\bour\b[^.!?]{0,130}$',before) and not re.search(r'\b(?:other|their|competitor|theirs|another)\b[^.!?]{0,90}$',before):
+                text=text[:term.end()]+' with registration'+text[term.end():]
+        if not re.search(r'\bregist',text,re.I) and re.search(r'\b(?:10|ten)[ -]years?\b|parts? (?:are |is )?covered|compressor (?:is |will be )?covered',low):
+            return ''
+    if re.search(r'\b(?:the |your )?compressor (?:is |will be |would be )covered\b',low):
+        return ''
+    return text
+
 def payload(labor, history):
-    return {'model': MODEL, 'system': SYSTEM.format(labor=rules.LABOR[labor]),
+    return {'model': MODEL, 'system': SYSTEM.format(labor=rules.LABOR[labor])+quality(labor,history),
             'messages': history, 'thinking': {'type':'disabled'}}
 
 class Rejected(Exception):
@@ -83,18 +112,21 @@ def generate(labor, history, post):
     if result.get('stop_reason')!='end_turn' or len(parts)!=1 or parts[0].get('type')!='text':
         return None, cost
     msg = parts[0]['text'].strip('“”" \n')
+    msg = checked_terms(msg)
     if (re.search(r'^hold\b', msg, re.I) or personal(msg) or unsupported(msg)
         or rules.check(msg, labor, history, rules.topic_for(history))):
         return None, cost
     return msg, cost
 
 def outcome(labor,history,reply):
-    if not reply:
-        return dict(status='hold', reply='', action='Draft withheld. Have a person check the request and the written terms.')
     topic=rules.topic_for(history)
     note=rules.REASON.get(topic,'Check the draft against the estimate before using it.')
     if topic=='warranty':
         note={'included':'Repair labor ends after year two. Verify any visit fees separately.',
               'unknown':'The estimator must confirm repair labor in writing before treating this as a yes.',
               'excluded':'Repair labor is excluded. Installation is included in the total.'}[labor]
+    if later_repair(labor,history):
+        note='Repair labor ends after year two. The office must verify the service charge before quoting a bill.'
+    if not reply:
+        return dict(status='hold',reply='',action='Draft withheld. '+note)
     return dict(status='draft', reply=reply, action=note)

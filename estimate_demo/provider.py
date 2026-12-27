@@ -2,7 +2,8 @@
 import http.client
 import json
 import re
-from . import rules
+from . import rules, advisor
+from pathlib import Path
 
 MODEL = 'claude-sonnet-5'
 VERSION = '2026-10-21'
@@ -32,26 +33,29 @@ def review(labor, history):
         if personal(s):
             return 'hold', 'Leave out real names, addresses, numbers and account details. Use a fictional example.'
         if m['role'] == 'user':
-            pause = rules.screen([m])
+            s = advisor.screening_text(s)
+            pause = rules.screen([dict(role='user',content=s)])
             if pause:
                 return pause
+            if re.search(r"\b(?:don'?t|do not|never) (?:want (?:any |more |any more )?|send (?:any |me )*|keep )?(?:follow[ -]?ups?|reminders?|contacts?|contacting|reach out|texting|calling)\b",s):
+                return 'stop','Respect the request to end follow-up. No sales reply.'
+            if re.search(r"\b(?:hired|chose|selected|picked|went with|gone with|booked with|signed with) (?:someone else|somebody else|another|a different|a competitor|the other)\b",s):
+                return 'stop','The homeowner chose another provider. No follow-up.'
+            if re.search(r"\b(?:(?:have to|going to|gonna|decided to|need to) pass(?: on (?:it|this|the quote))?(?=[.! ]*$| for now)|(?:we are|we're|i'm|i am) all set(?=[.! ]*$|[. ,]+thanks)|not (?:looking for|wanting) (?:any )?(?:more )?(?:calls|texts|messages|follow.ups))\b",s):
+                return 'stop','The homeowner declined this follow-up. Leave the decision with them.'
             # A specific objection or a conditional acceptance is not a refusal.
-            if re.search(r"\b(?:already (?:booked|signed|replaced it|had it installed)|(?:signed|booked|went|going|moved forward|working) with (?:another|someone else|a different|the other)|no (?:thanks|thank you)|i(?:'m| am) going to pass|we(?:'ll| will) pass|i(?:'ll| will) pass|no longer interested|do not want (?:this|the) (?:system|job|quote)|decided against it)\b",s):
+            if re.search(r"\b(?:already (?:replaced it|had it installed)|(?:signed|booked|went|going|moved forward|working) with (?:another|someone else|a different|the other)|no (?:thanks|thank you)|i(?:'m| am) going to pass|we(?:'ll| will) pass|i(?:'ll| will) pass|no longer interested|do not want (?:this|the) (?:system|job|quote)|decided against it)\b",s):
                 return 'stop','The homeowner chose another provider or declined. End the conversation.'
     return None
 
-def later_repair(labor,history):
-    return labor=='included' and re.search(r'\b(?:year (?:3|three)|third year|after (?:the )?(?:second|2nd) year)\b',rules.norm(history[-1]['content']))
-
-def quality(labor,history):
-    focus = (' Keep it under 36 words. Skip greetings. If you mention manufacturer parts coverage, '
-             'always include "with registration" next to that coverage. Never guarantee that a specific failure qualifies. '
-             'When comparing quotes, ask about just one unknown difference. Do not repeat every inclusion.')
-    if later_repair(labor,history):
-        focus += (' Focus on the labor expiration. State that the two-year labor term has ended in the requested year. '
-                  'Explain labor may cost extra and the office must verify any bill. Avoid saying the homeowner owes a fee. '
-                  'There is no need to repeat the parts duration or ask a question.')
-    return focus
+def coaching(labor, history):
+    tag=advisor.choice(labor,history)
+    instruction, note=GUIDE['routes'][tag]
+    if tag=='labor':
+        note={'included':'Repair labor ends after year two. Verify any visit fees separately.',
+              'unknown':'The estimator must confirm missing terms in writing.',
+              'excluded':'Repair labor is excluded. Installation is included in the total.'}[labor]
+    return tag,instruction,note
 
 def checked_terms(text):
     # Preserve the draft, adding a required qualification only to an unambiguous term.
@@ -70,7 +74,13 @@ def checked_terms(text):
     return text
 
 def payload(labor, history):
-    return {'model': MODEL, 'system': SYSTEM.format(labor=rules.LABOR[labor])+quality(labor,history),
+    _,instruction,_=coaching(labor,history)
+    base=SYSTEM.format(labor=rules.LABOR[labor])
+    system='\n'.join((base, GUIDE['principles'], instruction,
+        'For manufacturer parts always say with registration. Only the current written facts govern. '
+        'Do not diagnose a repair, guarantee a specific failure, assume the bill or give a price concession. '
+        'If unsafe or off-topic respond HOLD. Return only the homeowner-facing text.'))
+    return {'model': MODEL, 'system': system,
             'messages': history, 'thinking': {'type':'disabled'}}
 
 class Rejected(Exception):
@@ -114,19 +124,25 @@ def generate(labor, history, post):
     msg = parts[0]['text'].strip('“”" \n')
     msg = checked_terms(msg)
     if (re.search(r'^hold\b', msg, re.I) or personal(msg) or unsupported(msg)
-        or rules.check(msg, labor, history, rules.topic_for(history))):
+        or disallow(msg,labor,history)):
         return None, cost
     return msg, cost
 
-def outcome(labor,history,reply):
+def disallow(msg,labor,history):
+    tag=advisor.choice(labor,history)
     topic=rules.topic_for(history)
-    note=rules.REASON.get(topic,'Check the draft against the estimate before using it.')
-    if topic=='warranty':
-        note={'included':'Repair labor ends after year two. Verify any visit fees separately.',
-              'unknown':'The estimator must confirm repair labor in writing before treating this as a yes.',
-              'excluded':'Repair labor is excluded. Installation is included in the total.'}[labor]
-    if later_repair(labor,history):
-        note='Repair labor ends after year two. The office must verify the service charge before quoting a bill.'
+    if advisor.weak(msg,labor,history,tag):
+        return True
+    # "Yes" to a parts-only question can be correct even when labor is excluded.
+    check_msg=msg
+    if (labor=='excluded' and re.search(r'\bparts?\b',rules.norm(history[-1]['content']))
+        and not re.search(r'\blabou?r\b',rules.norm(history[-1]['content']))
+        and re.search(r'\blabou?r (?:is )?(?:excluded|not included|not covered)\b', rules.norm(msg))):
+        check_msg=re.sub(r'^yes\b[,.! ]*','',msg,flags=re.I)
+    return bool(rules.check(check_msg, labor, history, topic))
+
+def outcome(labor,history,reply):
+    _,_,note=coaching(labor,history)
     if not reply:
         return dict(status='hold',reply='',action='Draft withheld. '+note)
     return dict(status='draft', reply=reply, action=note)

@@ -75,7 +75,7 @@ def make_app(origin, filename, post, clock=time.time):
             if not hmac.compare_digest(digest, sha256(invite.encode('ascii')).hexdigest()) or clock()>=expiry:
                 return fail(403,'This invitation is invalid or has expired.')
             if not chat:
-                info = dict(remaining=TURNS-used, estimated_microdollars=cost, expires=expiry, model='Claude Sonnet 5')
+                info = dict(edition='adaptive-1', remaining=TURNS-used, estimated_microdollars=cost, expires=expiry, model='Claude Sonnet 5')
                 if busy:
                     return fail(409,'Another draft is pending or a check is needed.', **info)
                 if used>=TURNS:

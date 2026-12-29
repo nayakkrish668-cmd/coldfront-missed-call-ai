@@ -128,6 +128,8 @@ def deliver(core, task_id, revision):
     label = "Update" if revision > 1 else "Request"
     text = (f"{label} {task_id[:8]} / {task['kind']} / {task['phone']}\n"
             f"{task['details']}")
+    if not shop and line == core.TWILIO_NUMBER and task["kind"] == "waitlist":
+        text = f"ColdFront owner alert | Waitlist {label.lower()} #{task_id[:8]}\n{task['phone']} | {task['details']}"
     try:
         message = core.twilio_client.messages.create(
             to=recipient, from_=line, body=text,

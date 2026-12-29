@@ -85,3 +85,61 @@ def test_csv_import_and_call_list(env, monkeypatch):
     assert [r["business"] for r in outreach.call_list()] == ["Peach HVAC"]
     va.log_call("Maria", "Peach HVAC", "4045550444", utc(2026, 12, 8, 15), "person", "callback")
     assert outreach.call_list() == []
+
+
+def test_trades_default_and_legacy(env, monkeypatch):
+    assert outreach.trades() == [("hvac", "HVAC contractor"), ("plumbing", "plumber")]
+    monkeypatch.setenv("OUTREACH_TRADE_QUERY", "HVAC company")
+    assert outreach.trades() == [("hvac", "HVAC company")]
+    monkeypatch.setenv("OUTREACH_TRADES", "plumbing=plumbing contractor")
+    assert outreach.trades() == [("plumbing", "plumbing contractor")]
+
+
+def test_pull_splits_across_trades_and_tags(env, monkeypatch):
+    monkeypatch.setenv("OUTREACH_METROS", "Atlanta, GA")
+    queries = []
+
+    def fake_search(q, t=""):
+        queries.append(q)
+        kind = "hvac" if q.startswith("HVAC") else "plumb"
+        return {"places": [{"id": f"{kind}{i}", "displayName": {"text": f"{kind} {i}"},
+                            "nationalPhoneNumber": f"(404) 555-{'1' if kind == 'hvac' else '2'}{i:03d}",
+                            "businessStatus": "OPERATIONAL"} for i in range(10)]}
+    monkeypatch.setattr(outreach, "places_search", fake_search)
+    monkeypatch.setattr(outreach, "find_email", lambda w: "")
+    assert outreach.pull_leads(limit=10) == 10
+    assert queries[0] == "HVAC contractor in Atlanta, GA" and "plumber in Atlanta, GA" in queries
+    with base.db() as conn:
+        counts = {r["trade"]: r["n"] for r in conn.execute("SELECT trade, COUNT(*) AS n FROM outreach_leads GROUP BY trade")}
+    assert counts == {"hvac": 5, "plumbing": 5}
+
+
+def test_push_uses_trade_campaign_and_holds_trade_without_one(env, monkeypatch):
+    monkeypatch.setenv("INSTANTLY_CAMPAIGN_ID", "hvac-camp")
+    outreach.add_lead("Peach HVAC", "", "info@peach.com", metro="Atlanta, GA")
+    outreach.add_lead("Drip Plumbing", "", "hi@drip.com", metro="Tampa, FL", trade="plumbing")
+    sent = []
+    monkeypatch.setattr(base, "instantly", lambda m, p, b: sent.append(b) or {"leads_uploaded": len(b["leads"])})
+    now = base.utcnow()
+    # No plumbing campaign yet: only the HVAC lead goes, plumbing waits.
+    assert outreach.push_due(now) == 1
+    assert [(b["campaign_id"], b["leads"][0]["custom_variables"]["trade"]) for b in sent] == [("hvac-camp", "hvac")]
+    assert [d["email"] for d in outreach.leads_due(now)] == ["hi@drip.com"]
+    monkeypatch.setenv("INSTANTLY_CAMPAIGN_ID_PLUMBING", "plumb-camp")
+    assert outreach.push_due(now) == 1
+    assert sent[-1]["campaign_id"] == "plumb-camp"
+    assert sent[-1]["leads"][0]["custom_variables"]["trade"] == "plumbing"
+
+
+def test_existing_table_gets_trade_column(env):
+    with base.db() as conn:
+        conn.execute("DROP TABLE outreach_leads")
+        conn.execute("CREATE TABLE outreach_leads (id INTEGER PRIMARY KEY AUTOINCREMENT, place_id TEXT UNIQUE, "
+                     "business TEXT NOT NULL, phone TEXT, email TEXT, website TEXT, address TEXT, metro TEXT, "
+                     "rating REAL, review_count INTEGER, source TEXT NOT NULL, status TEXT NOT NULL, pushed_at TEXT, "
+                     "error TEXT, created_at TEXT NOT NULL)")
+        conn.execute("INSERT INTO outreach_leads (business, source, status, created_at) VALUES ('Old', 'csv', 'ready', '2026-12-01T00:00:00+00:00')")
+        conn.commit()
+    outreach.init_db()
+    with base.db() as conn:
+        assert conn.execute("SELECT trade FROM outreach_leads").fetchone()[0] == "hvac"
